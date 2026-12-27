@@ -3977,7 +3977,7 @@
 (function(){
   "use strict";
   var CONFIG = {
-    apiKey: "AIzaSyDgML99_c_SYbo0Lwbjq3wYhH7_sKB_w6o",
+    apiKey: "AIzaSyDgML99_c_SYbo0lwbjq3wYhH7_sKB_w6o",
     authDomain: "goldenmela-game.firebaseapp.com",
     projectId: "goldenmela-game",
     storageBucket: "goldenmela-game.firebasestorage.app",
@@ -4065,23 +4065,43 @@
   function markAdminSession(){
     try { sessionStorage.setItem(ADMIN_SESSION_KEY, "1"); } catch(e){}
   }
-  function gmError(code){
+  function gmError(code, causeCode){
     var err = new Error(code);
     err.code = code;
+    if (causeCode) err.causeCode = causeCode;
     return err;
   }
+  /* Every Firebase Auth / Firestore error becomes one of our gm/*
+     codes, which the account layer turns into a plain-language
+     message. The raw code is kept in the console for diagnosis and
+     is never shown to players. */
   function mapAuthError(err){
     var code = err && err.code ? String(err.code) : "";
-    if (code === "auth/email-already-in-use") return gmError("gm/taken");
+    if (code && window.console && console.warn)
+      console.warn("[Golden Mela] live server error:", code);
+    if (code === "auth/email-already-in-use" || code === "already-exists")
+      return gmError("gm/taken", code);
     if (code === "auth/network-request-failed" || code === "auth/timeout"
-        || code === "unavailable" || code === "deadline-exceeded") return gmError("gm/network");
-    if (code === "auth/too-many-requests") return gmError("gm/too-many");
+        || code === "unavailable" || code === "deadline-exceeded"
+        || code === "cancelled" || code === "aborted")
+      return gmError("gm/network", code);
+    if (code === "auth/too-many-requests" || code === "resource-exhausted")
+      return gmError("gm/too-many", code);
     if (code === "auth/user-not-found" || code === "auth/wrong-password"
         || code === "auth/invalid-credential" || code === "auth/invalid-login-credentials"
         || code === "auth/user-disabled" || code === "auth/invalid-email")
-      return gmError("gm/invalid");
-    if (code === "permission-denied") return gmError("gm/denied");
-    return gmError("gm/other");
+      return gmError("gm/invalid", code);
+    if (code === "auth/weak-password") return gmError("gm/weak", code);
+    if (code === "auth/operation-not-allowed")
+      return gmError("gm/not-enabled", code);
+    if (code === "auth/unauthorized-domain" || code === "auth/invalid-api-key"
+        || code === "auth/api-key-not-valid" || code === "auth/app-not-authorized"
+        || code === "auth/invalid-app-credential" || code === "auth/app-deleted"
+        || code === "auth/project-not-found")
+      return gmError("gm/config", code);
+    if (code === "permission-denied" || code === "unauthenticated")
+      return gmError("gm/denied", code);
+    return gmError("gm/other", code);
   }
   function withTimeout(promise, ms){
     return new Promise(function(resolve, reject){
@@ -4947,7 +4967,11 @@
       logout:"Log out / switch account", changePassword:"Change PIN",
       currentPassword:"Current PIN", newPassword:"New PIN (4–6 digits)", confirmNewPassword:"Type the new PIN again",
       savePassword:"Save new PIN", passwordChanged:"✅ PIN changed.",
-      currentPasswordWrong:"Current PIN is wrong."
+      currentPasswordWrong:"Current PIN is wrong.",
+      serverError:"Something went wrong on the live server. Please wait a moment and try again.",
+      serverConfigError:"The live server is not set up correctly yet. Please tell the admin and try again later.",
+      serverNotEnabled:"ID creation is not switched on at the live server yet. Please tell the admin and try again later.",
+      serverDenied:"The live server did not allow this. Please wait a moment and try again, or tell the admin."
     },
     bn: {
       titleRegister:"নিজের আইডি খুলুন", titleLogin:"আবার স্বাগতম",
@@ -5020,7 +5044,11 @@
       logout:"লগআউট / অ্যাকাউন্ট বদলান", changePassword:"পিন বদলান",
       currentPassword:"বর্তমান পিন", newPassword:"নতুন পিন (৪–৬ সংখ্যা)", confirmNewPassword:"নতুন পিন আবার লিখুন",
       savePassword:"নতুন পিন রাখুন", passwordChanged:"✅ পিন বদলে গেছে।",
-      currentPasswordWrong:"বর্তমান পিন ভুল।"
+      currentPasswordWrong:"বর্তমান পিন ভুল।",
+      serverError:"লাইভ সার্ভারে একটা সমস্যা হয়েছে। একটু অপেক্ষা করে আবার চেষ্টা করুন।",
+      serverConfigError:"লাইভ সার্ভারের সেটআপ এখনো ঠিক হয়নি। অ্যাডমিনকে জানিয়ে পরে আবার চেষ্টা করুন।",
+      serverNotEnabled:"লাইভ সার্ভারে আইডি খোলা এখনো চালু হয়নি। অ্যাডমিনকে জানিয়ে পরে আবার চেষ্টা করুন।",
+      serverDenied:"লাইভ সার্ভার এটা অনুমতি দেয়নি। একটু অপেক্ষা করে আবার চেষ্টা করুন, অথবা অ্যাডমিনকে জানান।"
     },
     hi: {
       titleRegister:"अपनी ID बनाएं", titleLogin:"फिर से स्वागत है",
@@ -5088,7 +5116,11 @@
       logout:"लॉग आउट / अकाउंट बदलें", changePassword:"पिन बदलें",
       currentPassword:"मौजूदा पिन", newPassword:"नया पिन", confirmNewPassword:"नया पिन फिर लिखें",
       savePassword:"नया पिन सेव करें", passwordChanged:"✅ पिन बदल गया।",
-      currentPasswordWrong:"मौजूदा पिन गलत है।"
+      currentPasswordWrong:"मौजूदा पिन गलत है।",
+      serverError:"लाइव सर्वर पर कुछ गड़बड़ हुई। थोड़ी देर रुककर फिर कोशिश करें।",
+      serverConfigError:"लाइव सर्वर का सेटअप अभी ठीक नहीं है। एडमिन को बताकर बाद में फिर कोशिश करें।",
+      serverNotEnabled:"लाइव सर्वर पर ID बनाना अभी चालू नहीं है। एडमिन को बताकर बाद में फिर कोशिश करें।",
+      serverDenied:"लाइव सर्वर ने इसकी अनुमति नहीं दी। थोड़ी देर रुककर फिर कोशिश करें, या एडमिन को बताएं।"
     },
     ta: {
       titleRegister:"உங்கள் ID-ஐ உருவாக்குங்கள்", titleLogin:"மீண்டும் வரவேற்கிறோம்",
@@ -5156,7 +5188,11 @@
       logout:"வெளியேறு / கணக்கை மாற்று", changePassword:"PIN-ஐ மாற்று",
       currentPassword:"தற்போதைய PIN", newPassword:"புதிய PIN", confirmNewPassword:"புதிய PIN-ஐ மீண்டும் எழுதுங்கள்",
       savePassword:"புதிய PIN-ஐச் சேமி", passwordChanged:"✅ PIN மாற்றப்பட்டது.",
-      currentPasswordWrong:"தற்போதைய PIN தவறு."
+      currentPasswordWrong:"தற்போதைய PIN தவறு.",
+      serverError:"லைவ் சர்வரில் ஒரு சிக்கல் ஏற்பட்டது. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.",
+      serverConfigError:"லைவ் சர்வர் அமைப்பு இன்னும் சரியாகவில்லை. அட்மினிடம் சொல்லி பின்னர் முயற்சிக்கவும்.",
+      serverNotEnabled:"லைவ் சர்வரில் ID உருவாக்குவது இன்னும் இயக்கப்படவில்லை. அட்மினிடம் சொல்லி பின்னர் முயற்சிக்கவும்.",
+      serverDenied:"லைவ் சர்வர் இதை அனுமதிக்கவில்லை. சிறிது நேரம் கழித்து முயற்சிக்கவும், அல்லது அட்மினிடம் சொல்லவும்."
     },
     ur: {
       titleRegister:"اپنی ID بنائیں", titleLogin:"دوبارہ خوش آمدید",
@@ -5224,7 +5260,11 @@
       logout:"لاگ آؤٹ / اکاؤنٹ بدلیں", changePassword:"پن بدلیں",
       currentPassword:"موجودہ پن", newPassword:"نیا پن", confirmNewPassword:"نیا پن دوبارہ لکھیں",
       savePassword:"نیا پن محفوظ کریں", passwordChanged:"✅ پن بدل گیا۔",
-      currentPasswordWrong:"موجودہ پن غلط ہے۔"
+      currentPasswordWrong:"موجودہ پن غلط ہے۔",
+      serverError:"لائیو سرور پر کچھ خرابی ہوئی۔ تھوڑی دیر بعد دوبارہ کوشش کریں۔",
+      serverConfigError:"لائیو سرور کی سیٹ اپ ابھی ٹھیک نہیں ہے۔ ایڈمن کو بتا کر بعد میں کوشش کریں۔",
+      serverNotEnabled:"لائیو سرور پر ID بنانا ابھی آن نہیں ہے۔ ایڈمن کو بتا کر بعد میں کوشش کریں۔",
+      serverDenied:"لائیو سرور نے اس کی اجازت نہیں دی۔ تھوڑی دیر بعد کوشش کریں، یا ایڈمن کو بتائیں۔"
     },
     ne: {
       titleRegister:"आफ्नो ID बनाउनुहोस्", titleLogin:"फेरि स्वागत छ",
@@ -5292,7 +5332,11 @@
       logout:"लगआउट / खाता बदल्नुहोस्", changePassword:"पिन बदल्नुहोस्",
       currentPassword:"हालको पिन", newPassword:"नयाँ पिन", confirmNewPassword:"नयाँ पिन फेरि लेख्नुहोस्",
       savePassword:"नयाँ पिन बचत गर्नुहोस्", passwordChanged:"✅ पिन बदलियो।",
-      currentPasswordWrong:"हालको पिन गलत छ।"
+      currentPasswordWrong:"हालको पिन गलत छ।",
+      serverError:"लाइभ सर्भरमा केही समस्या भयो। एकछिन पर्खेर फेरि प्रयास गर्नुहोस्।",
+      serverConfigError:"लाइभ सर्भरको सेटअप अझै ठीक भएको छैन। एडमिनलाई भनेर पछि फेरि प्रयास गर्नुहोस्।",
+      serverNotEnabled:"लाइभ सर्भरमा ID खोल्न अझै चालु भएको छैन। एडमिनलाई भनेर पछि फेरि प्रयास गर्नुहोस्।",
+      serverDenied:"लाइभ सर्भरले यसलाई अनुमति दिएन। एकछिन पर्खेर फेरि प्रयास गर्नुहोस्, वा एडमिनलाई भन्नुहोस्।"
     }
   };
 
@@ -5455,6 +5499,21 @@
     return hashPassword(password, account.salt).then(function(result){
       return sameText(result.hash, account.passwordHash);
     });
+  }
+  /* gm/* codes come from the live server layer; players always see
+     a plain-language sentence, never a raw code like "gm/other". */
+  function friendlyErrorText(err){
+    var code = err && err.code ? String(err.code) : "";
+    var map = {
+      "gm/taken":"usernameTaken", "gm/invalid":"invalidLogin",
+      "gm/network":"offlineNoAccount", "gm/denied":"serverDenied",
+      "gm/config":"serverConfigError", "gm/not-enabled":"serverNotEnabled",
+      "gm/weak":"passwordShort", "gm/other":"serverError"
+    };
+    if (code === "gm/too-many") return t("locked", { seconds:60 });
+    if (map[code]) return t(map[code]);
+    if (/^gm\//.test(code) || /^auth\//.test(code)) return t("serverError");
+    return t(code || "storageError", err && err.vars);
   }
   function authError(code, vars){
     var err = new Error(code);
@@ -5842,17 +5901,26 @@
             "আপনার রেফারেন্স কোডে বন্ধু " + displayName + " (@" + username
               + ") নতুন আইডি খুলেছেন — " + referralAmount
               + " কয়েন বোনাস অটোমেটিক আপনার ব্যালেন্সে যোগ হয়েছে! 🎉",
-            { t:Date.now(), fromUid:found.uid,
-              fromUsername:found.data.usernameKey || "",
-              fromName:found.data.displayName || found.data.name || "",
-              toUid:uid, toUsername:username, toName:displayName,
+            { t:Date.now(), fromUid:uid,
+              fromUsername:username,
+              fromName:displayName,
+              toUid:found.uid, toUsername:found.data.usernameKey || "",
+              toName:found.data.displayName || found.data.name || "",
               code:found.data.referralCode || "", amount:referralAmount })
             .then(function(){
               referralFlashText = t("referralFlash", {
                 amount:referralAmount,
                 name:found.data.displayName || found.data.name || found.data.usernameKey
               });
+            }, function(){
+              /* bonus could not be recorded; the ID itself still opens */
+              referralFlashText = "";
             });
+        }).catch(function(err){
+          if (err && err.code === "referralInvalid") throw err;
+          /* code lookup unreachable: open the ID without the bonus
+             rather than leaving a half-created account behind */
+          referrer = null; referralAmount = 0;
         });
       }
       return referralStep.then(function(){
@@ -5878,7 +5946,7 @@
           return materializeFirebaseAccount(uid, username, password, doc,
             { flashKind:"created", referralFlashText:referralFlashText });
         }, function(err){
-          if (err && (err.code === "gm/denied" || err.code === "gm/network")){
+          if (err && /^gm\//.test(err.code || "")){
             /* Auth account exists; Firestore not ready yet. Play on
                this device and sync automatically once rules are on. */
             return materializeFirebaseAccount(uid, username, password, doc,
@@ -5913,6 +5981,7 @@
       });
       return GMFirebase.setUserDoc(uid, doc, false).then(function(){
         GMFirebase.ensureCodeDocs(uid, username, displayName, playerId);
+      }, function(){}).then(function(){
         return createAccountLocal({
           displayName:displayName, username:username, password:password,
           startingCoins:coins, claimLegacy:false, login:false,
@@ -5941,6 +6010,12 @@
             localOpts.offlineFlash = true;
             return createAccountLocal(localOpts);
           }
+          if (err && err.code === "gm/config") throw authError("serverConfigError");
+          if (err && err.code === "gm/not-enabled") throw authError("serverNotEnabled");
+          if (err && err.code === "gm/denied") throw authError("serverDenied");
+          if (err && err.code === "gm/weak") throw authError("passwordShort");
+          if (err && err.code === "gm/too-many") throw authError("locked", { seconds:60 });
+          if (err && /^gm\//.test(err.code || "")) throw authError("serverError");
           throw err;
         });
     }
@@ -5950,6 +6025,7 @@
         if (err && err.code === "gm/taken") throw authError("usernameTaken");
         if (err && (err.code === "gm/network" || err.code === "gm/denied"))
           return createAccountLocal(options);
+        if (err && /^gm\//.test(err.code || "")) throw authError("serverError");
         throw err;
       });
   }
@@ -6001,10 +6077,15 @@
     return firebaseLogin(username, pin).catch(function(err){
       var code = err && err.code;
       if (code === "gm/too-many") throw authError("locked", { seconds:60 });
-      if (code === "gm/network" || code === "gm/denied"){
+      if (code === "gm/network" || code === "gm/denied" || code === "gm/config"
+          || code === "gm/not-enabled" || code === "gm/other"){
         var reg = readRegistry();
-        if (!reg.accounts[username]) throw authError("offlineNoAccount");
-        return loginLocal(username, pin, true);
+        if (reg.accounts[username]) return loginLocal(username, pin, true);
+        if (code === "gm/config") throw authError("serverConfigError");
+        if (code === "gm/not-enabled") throw authError("serverNotEnabled");
+        if (code === "gm/denied") throw authError("serverDenied");
+        if (code === "gm/other") throw authError("serverError");
+        throw authError("offlineNoAccount");
       }
       if (code === "gm/invalid"){
         /* maybe a device-local account from before the live version:
@@ -6022,7 +6103,7 @@
               if (account.firebaseUid) return loginLocal(username, pin, true);
               throw authError("invalidLogin");
             }
-            if (err2 && (err2.code === "gm/network" || err2.code === "gm/denied"))
+            if (err2 && /^gm\//.test(err2.code || ""))
               return loginLocal(username, pin, true);
             throw err2;
           });
@@ -6234,9 +6315,7 @@
       var username = normalizeUsername(value);
       return validUsername(username) && !readRegistry().accounts[username];
     },
-    errorText:function(err){
-      return t(err && err.code ? err.code : "storageError", err && err.vars);
-    }
+    errorText:friendlyErrorText
   };
 
   var overlay = $("authOverlay");
@@ -6541,14 +6620,14 @@
         });
       } catch(err) {
         setBusy(button, false);
-        error.textContent = t(err.code || "storageError", err.vars);
+        error.textContent = friendlyErrorText(err);
         return;
       }
       promise.then(function(){
         window.location.reload();
       }).catch(function(err){
         setBusy(button, false);
-        error.textContent = t(err.code || "storageError", err.vars);
+        error.textContent = friendlyErrorText(err);
       });
     });
 
@@ -6562,14 +6641,14 @@
         promise = login($("loginUsername").value, $("loginPassword").value);
       } catch(err) {
         setBusy(button, false);
-        error.textContent = t(err.code || "invalidLogin", err.vars);
+        error.textContent = friendlyErrorText(err);
         return;
       }
       promise.then(function(){
         window.location.reload();
       }).catch(function(err){
         setBusy(button, false);
-        error.textContent = t(err.code || "invalidLogin", err.vars);
+        error.textContent = friendlyErrorText(err);
       });
     });
 
