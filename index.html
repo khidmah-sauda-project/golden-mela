@@ -3953,15 +3953,915 @@
       </form>
     </section>
     <p class="auth-note"><strong data-auth-i18n="freeCoins">নতুন আইডিতে ৫০০ কয়েন ফ্রি।</strong>
-      <span data-auth-i18n="deviceNote">এই সংস্করণে অ্যাকাউন্ট এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে; সব ফোনে একই আইডি চালাতে Firebase লাইভ সংস্করণ লাগবে। পিন মনে রাখুন।</span></p>
+      <span data-auth-i18n="deviceNote">আপনার আইডি এখন লাইভ — একই ইউজারনেম আর পিন দিয়ে সব ফোনে লগইন করুন, ব্যালেন্স সব জায়গায় একই থাকবে। পিন মনে রাখুন, কারো সঙ্গে ভাগ করবেন না।</span></p>
   </div>
 </div>
 
+<!-- Firebase live layer: Auth + Firestore (compat SDK, classic scripts).
+     The web config below is public by design; access is controlled by
+     Firestore security rules: players reach only their own document,
+     admin reads/writes need an admins/{uid} doc the owner creates in
+     the Firebase console. Virtual coins only. -->
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+<script>
+/* ============ GOLDEN MELA FIREBASE LIVE LAYER ============
+   One account on every phone: Firebase Auth (username + PIN mapped to
+   username@goldenmela.game / GM-<pin>-mela) and Firestore users/{uid}
+   holding the player fields plus the full game state. config/main
+   carries admin settings (notices, Rich Golden live state, live-count
+   base, bonus settings); requests/ carries deposit/withdraw requests.
+   If Firebase is unreachable the game keeps working on this device
+   (local fallback) and syncs on the next online login. */
+(function(){
+  "use strict";
+  var CONFIG = {
+    apiKey: "AIzaSyDgML99_c_SYbo0Lwbjq3wYhH7_sKB_w6o",
+    authDomain: "goldenmela-game.firebaseapp.com",
+    projectId: "goldenmela-game",
+    storageBucket: "goldenmela-game.firebasestorage.app",
+    messagingSenderId: "523419646467",
+    appId: "1:523419646467:web:6904a090a3d0e0e558ac36"
+  };
+  var REGISTRY_KEY = "goldenMela.accounts.v1";
+  var STATE_PREFIX = "goldenMela.account.v1.";
+  var RG_CFG_KEY = "goldenMela.richGolden.v2";
+  var DEVICE_KEY = "goldenMela.device.v1";
+  var SYNC_KEY = "goldenMela.sync.v1";
+  var ADMIN_SESSION_KEY = "gmAdminSession";
+
+  function readJSON(key){
+    try {
+      var raw = localStorage.getItem(key);
+      if (!raw) return null;
+      var v = JSON.parse(raw);
+      return v && typeof v === "object" ? v : null;
+    } catch(e){ return null; }
+  }
+  function writeJSON(key, value){
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch(e){}
+  }
+  function clean(v){ return JSON.parse(JSON.stringify(v === undefined ? null : v)); }
+  function num(v, d){ return (typeof v === "number" && isFinite(v)) ? v : d; }
+  function round2(v){ return Math.round(v * 100) / 100; }
+
+  var deviceId = "";
+  try { deviceId = localStorage.getItem(DEVICE_KEY) || ""; } catch(e){}
+  if (!deviceId){
+    deviceId = "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    try { localStorage.setItem(DEVICE_KEY, deviceId); } catch(e){}
+  }
+  var syncMeta = readJSON(SYNC_KEY) || {};
+  function saveSyncMeta(){ writeJSON(SYNC_KEY, syncMeta); }
+
+  var available = !!(window.firebase && firebase.initializeApp && firebase.auth && firebase.firestore);
+  var app = null, auth = null, db = null;
+  var status = available ? "init" : "unavailable"; /* init|online|offline|denied|unavailable */
+  var authUser = null;
+  var applyingRemote = false;
+  var lastStateSig = "";
+  var pushTimer = null, configTimer = null;
+  var pendingConfig = null, lastConfigSig = "";
+  var lastConfig = null;
+  var configSubscribers = [];
+  var unsubConfig = null, unsubOwn = null, unsubMyReq = null;
+  var unsubAdminUsers = null, unsubAdminReq = null;
+  var ownDocCache = null;
+  var adminKnown = null; /* null unknown, true/false from admins/{uid} */
+  function checkAdmin(){
+    if (!available || !authUser) return Promise.resolve(false);
+    if (adminKnown !== null) return Promise.resolve(adminKnown);
+    return db.collection("admins").doc(authUser.uid).get().then(function(snap){
+      adminKnown = snap.exists;
+      return adminKnown;
+    }).catch(function(){ return false; });
+  }
+  function requireAdmin(){
+    return checkAdmin().then(function(isAdmin){
+      if (!isAdmin) throw gmError("gm/denied");
+      return true;
+    });
+  }
+  var deferredOwnDoc = null, deferTimer = null;
+
+  if (available){
+    try {
+      app = firebase.apps && firebase.apps.length ? firebase.app() : firebase.initializeApp(CONFIG);
+      auth = firebase.auth(app);
+      db = firebase.firestore(app);
+      try { auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL); } catch(e){}
+    } catch(e){
+      available = false;
+      status = "unavailable";
+    }
+  }
+
+  function emailFor(username){ return String(username || "").trim().toLowerCase() + "@goldenmela.game"; }
+  function passwordFor(pin){ return "GM-" + String(pin || "") + "-mela"; }
+  function isAdminSession(){
+    try { return sessionStorage.getItem(ADMIN_SESSION_KEY) === "1"; } catch(e){ return false; }
+  }
+  function markAdminSession(){
+    try { sessionStorage.setItem(ADMIN_SESSION_KEY, "1"); } catch(e){}
+  }
+  function gmError(code){
+    var err = new Error(code);
+    err.code = code;
+    return err;
+  }
+  function mapAuthError(err){
+    var code = err && err.code ? String(err.code) : "";
+    if (code === "auth/email-already-in-use") return gmError("gm/taken");
+    if (code === "auth/network-request-failed" || code === "auth/timeout"
+        || code === "unavailable" || code === "deadline-exceeded") return gmError("gm/network");
+    if (code === "auth/too-many-requests") return gmError("gm/too-many");
+    if (code === "auth/user-not-found" || code === "auth/wrong-password"
+        || code === "auth/invalid-credential" || code === "auth/invalid-login-credentials"
+        || code === "auth/user-disabled" || code === "auth/invalid-email")
+      return gmError("gm/invalid");
+    if (code === "permission-denied") return gmError("gm/denied");
+    return gmError("gm/other");
+  }
+  function withTimeout(promise, ms){
+    return new Promise(function(resolve, reject){
+      var done = false;
+      var timer = setTimeout(function(){
+        if (!done){ done = true; reject(gmError("gm/network")); }
+      }, ms || 12000);
+      promise.then(function(v){
+        if (!done){ done = true; clearTimeout(timer); resolve(v); }
+      }, function(e){
+        if (!done){ done = true; clearTimeout(timer); reject(e); }
+      });
+    });
+  }
+  function guard(promise){
+    if (!available) return Promise.reject(gmError("gm/network"));
+    return withTimeout(Promise.resolve(promise)).catch(function(err){
+      if (err && /^gm\//.test(err.code || "")) throw err;
+      throw mapAuthError(err);
+    });
+  }
+
+  /* ---------- user document shape ---------- */
+  function stripAdminCfg(cfg){
+    if (!cfg || typeof cfg !== "object") return cfg;
+    var out = clean(cfg);
+    delete out.userWin; /* per-user win rate lives on each user doc */
+    return out;
+  }
+  function buildUserDoc(state, extra){
+    extra = extra || {};
+    var profile = (state && state.profile) || {};
+    var playerId = extra.playerId || profile.id || "";
+    var doc = {
+      name: extra.displayName || profile.name || "",
+      displayName: extra.displayName || profile.name || "",
+      username: extra.username || profile.username || "",
+      usernameKey: extra.username || profile.username || "",
+      playerId: playerId,
+      referralCode: playerId ? "GM-" + String(playerId).replace(/^MJ-/i, "").toUpperCase() : "",
+      referredBy: extra.referredBy || "",
+      referralCount: num(extra.referralCount, 0),
+      referralBonusTotal: num(extra.referralBonusTotal, 0),
+      balance: round2(num(state && state.balance, 0)),
+      vault: round2(num(state && state.vault, 0)),
+      level: Math.max(1, Math.round(num(state && state.level, 1))),
+      xp: Math.max(0, Math.round(num(state && state.xp, 0))),
+      daily: clean((state && state.daily) || { streak:0, last:"" }),
+      dayBonus: clean((state && state.dayBonus)
+        || { date:"", gameNet:0, deposit:0, credited:0, played:false, depReq:false }),
+      transactions: clean(((state && state.transactions) || []).slice(0, 60)),
+      blocked: !!extra.blocked,
+      createdAt: num(extra.createdAt, Date.now()),
+      lastLoginAt: num(extra.lastLoginAt, Date.now()),
+      lastActiveAt: Date.now(),
+      updatedAt: Date.now(),
+      writer: deviceId
+    };
+    if (extra.winRate !== undefined) doc.winRate = extra.winRate;
+    if (state){
+      var stateCopy = clean(state);
+      if (stateCopy.adminCfg) stateCopy.adminCfg = stripAdminCfg(stateCopy.adminCfg);
+      doc.state = stateCopy;
+    }
+    return doc;
+  }
+
+  /* ---------- auth primitives ---------- */
+  function signIn(username, pin){
+    return guard(auth.signInWithEmailAndPassword(emailFor(username), passwordFor(pin)))
+      .then(function(cred){ status = "online"; return cred.user.uid; });
+  }
+  function registerAuth(username, pin){
+    return guard(auth.createUserWithEmailAndPassword(emailFor(username), passwordFor(pin)))
+      .then(function(cred){ status = "online"; return cred.user.uid; });
+  }
+  function adminCreateAuth(username, pin){
+    /* secondary app so creating a player never signs the admin out */
+    if (!available) return Promise.reject(gmError("gm/network"));
+    var secondary = null;
+    try {
+      secondary = firebase.app("gmSecondary");
+    } catch(e){
+      secondary = firebase.initializeApp(CONFIG, "gmSecondary");
+    }
+    var secondaryAuth = firebase.auth(secondary);
+    return guard(secondaryAuth.createUserWithEmailAndPassword(emailFor(username), passwordFor(pin)))
+      .then(function(cred){
+        var uid = cred.user.uid;
+        return secondaryAuth.signOut().then(function(){ return uid; }, function(){ return uid; });
+      });
+  }
+  function deleteAuthUser(){
+    if (!auth || !auth.currentUser) return Promise.resolve(false);
+    return guard(auth.currentUser.delete()).then(function(){ return true; },
+      function(){ return false; });
+  }
+  function updateOwnPassword(pin){
+    if (!auth || !auth.currentUser) return Promise.reject(gmError("gm/network"));
+    return guard(auth.currentUser.updatePassword(passwordFor(pin))).then(function(){ return true; });
+  }
+  function signOut(){
+    return pushNow().catch(function(){}).then(function(){
+      if (!auth) return false;
+      return guard(auth.signOut()).then(function(){ return true; }, function(){ return false; });
+    });
+  }
+
+  /* ---------- firestore primitives ---------- */
+  function getUserDoc(uid){
+    return guard(db.collection("users").doc(uid).get()).then(function(snap){
+      status = "online";
+      return snap.exists ? snap.data() : null;
+    });
+  }
+  function setUserDoc(uid, data, merge){
+    return guard(db.collection("users").doc(uid).set(clean(data), { merge: merge !== false }))
+      .then(function(){ status = "online"; return true; });
+  }
+  function setUserField(uid, patch){
+    if (!uid) return Promise.resolve(false);
+    return requireAdmin().then(function(){ return setUserFieldInner(uid, patch); });
+  }
+  function setUserFieldInner(uid, patch){
+    var data = clean(patch || {});
+    data.updatedAt = Date.now();
+    data.writer = isAdminSession() ? "admin" : deviceId;
+    return setUserDoc(uid, data, true);
+  }
+  function deleteUserDoc(uid){
+    if (!uid || !available) return Promise.resolve(false);
+    return requireAdmin().then(function(){
+      return guard(db.collection("users").doc(uid).delete());
+    })
+      .then(function(){ return true; }, function(){ return false; });
+  }
+  function ensureCodeDocs(uid, username, name, playerId){
+    if (!available || !uid || !username) return Promise.resolve(false);
+    var code = playerId ? "GM-" + String(playerId).replace(/^MJ-/i, "").toUpperCase() : "";
+    var data = { uid:uid, username:username, usernameKey:username,
+      name:name || "", displayName:name || "", playerId:playerId || "",
+      referralCode:code, blocked:false, updatedAt:Date.now() };
+    var jobs = [db.collection("usernames").doc(username).set(clean(data), { merge:true })];
+    if (code) jobs.push(db.collection("referralCodes").doc(code).set(clean(data), { merge:true }));
+    return Promise.all(jobs).then(function(){ return true; }, function(){ return false; });
+  }
+  function findReferrer(input){
+    var raw = String(input || "").trim();
+    if (!raw || !available) return Promise.resolve(null);
+    var upper = raw.toUpperCase().replace(/\s+/g, "");
+    var refs = [];
+    if (/^GM-[A-Z0-9]{6}$/.test(upper))
+      refs.push(db.collection("referralCodes").doc(upper));
+    if (/^[A-Z0-9]{6}$/.test(upper))
+      refs.push(db.collection("referralCodes").doc("GM-" + upper));
+    if (/^MJ-[A-Z0-9]{6}$/.test(upper))
+      refs.push(db.collection("referralCodes").doc("GM-" + upper.slice(3)));
+    refs.push(db.collection("usernames").doc(raw.toLowerCase().replace(/^@+/, "")));
+    function next(i){
+      if (i >= refs.length) return Promise.resolve(null);
+      return guard(refs[i].get()).then(function(snap){
+        if (snap.exists){
+          var data = snap.data();
+          return { uid:data.uid, data:data };
+        }
+        return next(i + 1);
+      });
+    }
+    return next(0);
+  }
+  /* The bonus is recorded as a pending referral (one per new player,
+     doc id = the new player's uid, so it cannot be farmed twice from
+     one account). The code owner's own client claims it into their
+     user doc — Firestore rules therefore never let one player write
+     another player's balance. */
+  function creditReferrer(uid, amount, label, inboxTitle, inboxBody, referralRecord){
+    if (!available || !referralRecord || !referralRecord.fromUid)
+      return Promise.reject(gmError("gm/network"));
+    var record = clean(referralRecord);
+    record.toUid = uid;
+    record.amount = amount;
+    record.label = label;
+    record.inboxTitle = inboxTitle;
+    record.inboxBody = inboxBody;
+    record.claimed = false;
+    record.t = Date.now();
+    return guard(db.collection("referrals").doc(record.fromUid).set(record))
+      .then(function(){ return { pending:true }; });
+  }
+  var claimingReferrals = {};
+  function claimReferral(record){
+    if (!authUser || record.toUid !== authUser.uid || record.claimed) return;
+    if (claimingReferrals[record.fromUid]) return;
+    claimingReferrals[record.fromUid] = true;
+    var refRef = db.collection("referrals").doc(record.fromUid);
+    var userRef = db.collection("users").doc(authUser.uid);
+    db.runTransaction(function(tx){
+      return tx.get(refRef).then(function(refSnap){
+        if (!refSnap.exists || refSnap.data().claimed) return null;
+        return tx.get(userRef).then(function(snap){
+          if (!snap.exists) return null;
+          var data = snap.data();
+          var amount = round2(num(record.amount, 0));
+          if (amount <= 0) return null;
+          var balance = round2(num(data.balance, 0) + amount);
+          var now = Date.now();
+          var entry = { t:now, label:record.label || "🎁 লিংক শেয়ার বোনাস",
+            delta:amount, cat:"bonus", bal:balance };
+          var patch = {
+            balance:balance,
+            referralCount:num(data.referralCount, 0) + 1,
+            referralBonusTotal:round2(num(data.referralBonusTotal, 0) + amount),
+            transactions:[entry].concat(Array.isArray(data.transactions) ? data.transactions : []).slice(0, 60),
+            updatedAt:now, writer:"referral"
+          };
+          if (data.state && typeof data.state === "object"){
+            var st = clean(data.state);
+            st.balance = balance;
+            st.transactions = [entry].concat(Array.isArray(st.transactions) ? st.transactions : []).slice(0, 120);
+            st.inbox = [{ title:record.inboxTitle || "🎁 লিংক শেয়ার বোনাস!",
+              body:record.inboxBody || "", when:now, read:false }]
+              .concat(Array.isArray(st.inbox) ? st.inbox : []).slice(0, 50);
+            patch.state = st;
+          }
+          tx.set(userRef, patch, { merge:true });
+          tx.set(refRef, { claimed:true, claimedAt:now }, { merge:true });
+          return amount;
+        });
+      });
+    }).then(function(amount){
+      delete claimingReferrals[record.fromUid];
+      if (amount && window.GMGame && GMGame.toast)
+        GMGame.toast("🎁 লিংক শেয়ার বোনাস +" + amount + " কয়েন আপনার ব্যালেন্সে যোগ হয়েছে!");
+    }).catch(function(){
+      delete claimingReferrals[record.fromUid];
+    });
+  }
+  var unsubReferrals = null;
+  function subscribeReferrals(){
+    if (!available || !authUser || unsubReferrals) return;
+    unsubReferrals = db.collection("referrals").where("toUid", "==", authUser.uid)
+      .onSnapshot(function(snap){
+        snap.forEach(function(doc){
+          var data = doc.data();
+          data.fromUid = doc.id;
+          if (!data.claimed) claimReferral(data);
+        });
+      }, function(){ unsubReferrals = null; });
+  }
+  /* admin add/deduct on a user doc; opts.depositBonus {pct, enabled}
+     also credits the daily bonus for an approved deposit, mirroring
+     the local noteDeposit rules. */
+  function adminAdjust(uid, amount, label, opts){
+    if (!available || !uid) return Promise.reject(gmError("gm/network"));
+    return requireAdmin().then(function(){ return adminAdjustInner(uid, amount, label, opts); });
+  }
+  function adminAdjustInner(uid, amount, label, opts){
+    opts = opts || {};
+    var ref = db.collection("users").doc(uid);
+    return guard(db.runTransaction(function(tx){
+      return tx.get(ref).then(function(snap){
+        if (!snap.exists) throw gmError("gm/invalid");
+        var data = snap.data();
+        var balance = num(data.balance, 0);
+        var applied = amount;
+        if (balance + applied < 0) applied = -balance;
+        applied = round2(applied);
+        balance = round2(balance + applied);
+        var now = Date.now();
+        var entries = [];
+        if (applied !== 0)
+          entries.push({ t: now, label: label || "অ্যাডমিন কয়েন", delta: applied,
+            cat: "other", bal: balance });
+        var bonus = 0;
+        var stateCopy = (data.state && typeof data.state === "object") ? clean(data.state) : null;
+        var dayBonus = (data.dayBonus && typeof data.dayBonus === "object")
+          ? clean(data.dayBonus)
+          : (stateCopy && stateCopy.dayBonus) || null;
+        if (opts.depositBonus){
+          var d = new Date();
+          var today = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0")
+            + "-" + String(d.getDate()).padStart(2, "0");
+          var dbn = (dayBonus && dayBonus.date === today) ? dayBonus
+            : { date: today, gameNet: 0, deposit: 0, credited: 0, played: false, depReq: false };
+          dbn.deposit = round2(num(dbn.deposit, 0) + Math.abs(amount));
+          dbn.depReq = true;
+          var rate = Math.max(0, Math.min(100, Math.round(num(opts.depositBonus.pct, 0))));
+          if (opts.depositBonus.enabled !== false && rate > 0){
+            var basis = Math.max(Math.max(0, -num(dbn.gameNet, 0)), dbn.deposit);
+            var due = Math.round(basis * rate / 100 * 2) / 2;
+            bonus = round2(due - num(dbn.credited, 0));
+            if (bonus > 0){
+              dbn.credited = due;
+              balance = round2(balance + bonus);
+              entries.unshift({ t: now, label: "🎁 দৈনিক বোনাস", delta: bonus,
+                cat: "bonus", bal: balance });
+            } else bonus = 0;
+          }
+          dayBonus = dbn;
+        }
+        var patch = {
+          balance: balance,
+          transactions: entries.concat(Array.isArray(data.transactions) ? data.transactions : []).slice(0, 60),
+          updatedAt: now,
+          writer: "admin"
+        };
+        if (dayBonus) patch.dayBonus = dayBonus;
+        if (stateCopy){
+          stateCopy.balance = balance;
+          stateCopy.transactions = entries
+            .concat(Array.isArray(stateCopy.transactions) ? stateCopy.transactions : []).slice(0, 120);
+          if (dayBonus) stateCopy.dayBonus = dayBonus;
+          if (bonus > 0){
+            stateCopy.inbox = [{ title: "🎁 দৈনিক বোনাস",
+              body: "আজকের ডিপোজিটের বোনাস +" + bonus + " কয়েন অটোমেটিক ব্যালেন্সে যোগ হয়েছে।",
+              when: now, read: false }]
+              .concat(Array.isArray(stateCopy.inbox) ? stateCopy.inbox : []).slice(0, 50);
+          }
+          patch.state = stateCopy;
+        }
+        tx.set(ref, patch, { merge: true });
+        return { applied: applied, balance: balance, bonus: bonus };
+      });
+    }));
+  }
+  function createRequest(data){
+    if (!available) return Promise.reject(gmError("gm/network"));
+    return guard(db.collection("requests").add(clean(data))).then(function(ref){
+      return ref.id;
+    });
+  }
+  function updateRequest(id, patch){
+    if (!available || !id) return Promise.reject(gmError("gm/network"));
+    return requireAdmin().then(function(){ return updateRequestInner(id, patch); });
+  }
+  function updateRequestInner(id, patch){
+    var data = clean(patch || {});
+    data.decidedAt = Date.now();
+    return guard(db.collection("requests").doc(id).set(data, { merge: true }))
+      .then(function(){ return true; });
+  }
+
+  /* ---------- own state sync ---------- */
+  function sessionAccount(){
+    var reg = readJSON(REGISTRY_KEY);
+    if (!reg || !reg.sessionUsername || !reg.accounts) return null;
+    var account = reg.accounts[reg.sessionUsername];
+    return account ? { reg: reg, account: account, username: reg.sessionUsername } : null;
+  }
+  function stateSig(raw){
+    var h = 5381;
+    for (var i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) | 0;
+    return raw.length + ":" + h;
+  }
+  function stateSaved(){
+    if (applyingRemote || !available) return;
+    var session = sessionAccount();
+    if (!session) return;
+    var raw = null;
+    try { raw = localStorage.getItem(STATE_PREFIX + encodeURIComponent(session.username)); }
+    catch(e){}
+    if (!raw) return;
+    var sig = stateSig(raw);
+    if (sig === lastStateSig) return;
+    lastStateSig = sig;
+    syncMeta.username = session.username;
+    syncMeta.dirtyAt = Date.now();
+    saveSyncMeta();
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = setTimeout(function(){ pushNow().catch(function(){}); }, 1200);
+  }
+  function pushNow(){
+    if (!available || !authUser) return Promise.resolve(false);
+    var session = sessionAccount();
+    if (!session) return Promise.resolve(false);
+    var account = session.account;
+    if (account.firebaseUid && account.firebaseUid !== authUser.uid)
+      return Promise.resolve(false);
+    var state = readJSON(STATE_PREFIX + encodeURIComponent(session.username));
+    if (!state) return Promise.resolve(false);
+    var doc = buildUserDoc(state, {
+      username: session.username,
+      displayName: (state.profile && state.profile.name) || account.displayName,
+      playerId: account.playerId,
+      referredBy: account.referredBy || "",
+      referralCount: account.referralCount || 0,
+      referralBonusTotal: account.referralBonusTotal || 0,
+      blocked: !!account.blocked,
+      createdAt: account.createdAt || Date.now(),
+      lastLoginAt: account.lastLoginAt || Date.now()
+    });
+    /* never overwrite admin-owned fields from the player's own push */
+    delete doc.blocked;
+    delete doc.referralCount;
+    delete doc.referralBonusTotal;
+    var updatedAt = doc.updatedAt;
+    return setUserDoc(authUser.uid, doc, true).then(function(){
+      syncMeta.username = session.username;
+      syncMeta.uid = authUser.uid;
+      syncMeta.lastSyncAt = updatedAt;
+      if (syncMeta.dirtyAt && syncMeta.dirtyAt <= updatedAt) syncMeta.dirtyAt = 0;
+      saveSyncMeta();
+      return true;
+    });
+  }
+  function applyOwnDoc(data){
+    var session = sessionAccount();
+    if (!session || !data) return;
+    if (data.writer === deviceId) {
+      syncMeta.lastSyncAt = Math.max(num(syncMeta.lastSyncAt, 0), num(data.updatedAt, 0));
+      saveSyncMeta();
+      return;
+    }
+    if (num(data.updatedAt, 0) <= num(syncMeta.lastSyncAt, 0)) return;
+    if (num(syncMeta.dirtyAt, 0) > num(data.updatedAt, 0)){
+      pushNow().catch(function(){}); /* offline play on this device is newer */
+      return;
+    }
+    var g = window.GMGame;
+    if (g && g.isBusy && g.isBusy()){
+      deferredOwnDoc = data;
+      if (!deferTimer){
+        deferTimer = setInterval(function(){
+          var gg = window.GMGame;
+          if (!deferredOwnDoc || (gg && gg.isBusy && gg.isBusy())) return;
+          clearInterval(deferTimer);
+          deferTimer = null;
+          var doc = deferredOwnDoc;
+          deferredOwnDoc = null;
+          applyOwnDoc(doc);
+        }, 1000);
+      }
+      return;
+    }
+    applyingRemote = true;
+    try {
+      if (data.state && typeof data.state === "object"){
+        var state = clean(data.state);
+        /* top-level fields win over the blob (admin edits land there) */
+        state.balance = round2(num(data.balance, num(state.balance, 0)));
+        state.vault = round2(num(data.vault, num(state.vault, 0)));
+        state.level = Math.max(1, Math.round(num(data.level, num(state.level, 1))));
+        state.xp = Math.max(0, Math.round(num(data.xp, num(state.xp, 0))));
+        if (data.dayBonus) state.dayBonus = clean(data.dayBonus);
+        if (data.daily) state.daily = clean(data.daily);
+        if (Array.isArray(data.transactions) && data.transactions.length)
+          state.transactions = clean(data.transactions);
+        writeJSON(STATE_PREFIX + encodeURIComponent(session.username), state);
+        try {
+          lastStateSig = stateSig(localStorage.getItem(
+            STATE_PREFIX + encodeURIComponent(session.username)) || "");
+        } catch(e){}
+      }
+      var reg = readJSON(REGISTRY_KEY);
+      if (reg && reg.accounts && reg.accounts[session.username]){
+        var account = reg.accounts[session.username];
+        if (data.displayName || data.name) account.displayName = data.displayName || data.name;
+        if (data.playerId) account.playerId = data.playerId;
+        account.referralCount = num(data.referralCount, account.referralCount || 0);
+        account.referralBonusTotal = num(data.referralBonusTotal, account.referralBonusTotal || 0);
+        account.blocked = !!data.blocked;
+        writeJSON(REGISTRY_KEY, reg);
+      }
+      syncMeta.username = session.username;
+      syncMeta.uid = authUser ? authUser.uid : syncMeta.uid;
+      syncMeta.lastSyncAt = num(data.updatedAt, Date.now());
+      syncMeta.dirtyAt = 0;
+      saveSyncMeta();
+      if (g && g.reloadState) g.reloadState();
+      applyWinRate(data);
+      if (data.blocked){
+        var reg2 = readJSON(REGISTRY_KEY);
+        if (reg2){ reg2.sessionUsername = ""; writeJSON(REGISTRY_KEY, reg2); }
+        if (auth) auth.signOut().catch(function(){});
+        setTimeout(function(){ window.location.reload(); }, 400);
+      }
+    } finally {
+      applyingRemote = false;
+    }
+  }
+  function applyWinRate(data){
+    var g = window.GMGame;
+    if (!g || !g.getAdminCfg || !g.setAdminCfg || !data || !data.playerId) return;
+    var map = clean(g.getAdminCfg().userWin || {});
+    if (typeof data.winRate === "number" && isFinite(data.winRate)){
+      var rate = Math.max(0, Math.min(100, Math.round(data.winRate)));
+      if (map[data.playerId] === rate) return;
+      map[data.playerId] = rate;
+    } else {
+      if (map[data.playerId] === undefined) return;
+      delete map[data.playerId];
+    }
+    applyingRemote = true;
+    try { g.setAdminCfg({ userWin: map }); } finally { applyingRemote = false; }
+  }
+
+  /* ---------- config/main sync ---------- */
+  function stripRg(rg){
+    if (!rg || typeof rg !== "object") return rg;
+    var out = clean(rg);
+    /* admin-only controls never leave the admin device */
+    delete out.forceMode;
+    delete out.forceAnimal;
+    delete out.forceCount;
+    delete out.userWinPct;
+    delete out.lastRoundPL;
+    if (Array.isArray(out.history))
+      out.history = out.history.map(function(h){
+        return { idx: h && h.idx, at: h && h.at };
+      });
+    return out;
+  }
+  function applyConfig(data){
+    if (!data || typeof data !== "object") return;
+    lastConfig = data;
+    var g = window.GMGame;
+    applyingRemote = true;
+    try {
+      if (g && data.adminCfg && g.setAdminCfg){
+        var cfg = clean(data.adminCfg);
+        delete cfg.userWin;
+        /* keep this device's per-user map (own rate / admin board) */
+        if (g.getAdminCfg) cfg.userWin = clean(g.getAdminCfg().userWin || {});
+        g.setAdminCfg(cfg);
+      }
+      if (!isAdminSession() && g){
+        if (typeof data.maintenance === "boolean" && g.setMaintenance
+            && g.isMaintenance && g.isMaintenance() !== data.maintenance)
+          g.setMaintenance(data.maintenance);
+        if (typeof data.bonusBase === "number" && g.setBonusBase
+            && g.getBonusBase && g.getBonusBase() !== data.bonusBase)
+          g.setBonusBase(data.bonusBase);
+      }
+      if (data.rg && typeof data.rg === "object"){
+        var localRg = readJSON(RG_CFG_KEY);
+        var remoteSpin = num(data.rg.spinId, 0);
+        var localSpin = localRg ? num(localRg.spinId, 0) : 0;
+        if (!isAdminSession() || remoteSpin > localSpin){
+          var merged = clean(data.rg);
+          if (localRg){
+            /* preserve admin-only fields already on this device */
+            ["forceMode", "forceAnimal", "forceCount", "userWinPct", "lastRoundPL"]
+              .forEach(function(k){
+                if (localRg[k] !== undefined) merged[k] = localRg[k];
+              });
+          }
+          writeJSON(RG_CFG_KEY, merged);
+        }
+      }
+    } finally {
+      applyingRemote = false;
+    }
+    configSubscribers.slice().forEach(function(cb){
+      try { cb(data); } catch(e){}
+    });
+    if (ownDocCache) applyWinRate(ownDocCache);
+  }
+  function onConfig(cb){
+    configSubscribers.push(cb);
+    if (lastConfig){
+      try { cb(lastConfig); } catch(e){}
+    }
+  }
+  function pushConfig(patch){
+    if (!available || !authUser || !isAdminSession() || applyingRemote) return;
+    pendingConfig = pendingConfig || {};
+    Object.keys(patch || {}).forEach(function(k){
+      pendingConfig[k] = k === "rg" ? stripRg(patch[k])
+        : k === "adminCfg" ? stripAdminCfg(patch[k]) : clean(patch[k]);
+    });
+    if (configTimer) clearTimeout(configTimer);
+    configTimer = setTimeout(flushConfig, 800);
+  }
+  function flushConfig(){
+    if (!pendingConfig || !available || !authUser) return;
+    if (adminKnown === null){
+      checkAdmin().then(function(){ flushConfig(); });
+      return;
+    }
+    if (!adminKnown){ pendingConfig = null; return; }
+    var data = pendingConfig;
+    pendingConfig = null;
+    var sig = JSON.stringify(data);
+    if (sig === lastConfigSig) return;
+    lastConfigSig = sig;
+    data.updatedAt = Date.now();
+    data.writer = deviceId;
+    db.collection("config").doc("main").set(data, { merge: true })
+      .then(function(){ status = "online"; })
+      .catch(function(err){
+        lastConfigSig = "";
+        if (err && err.code === "permission-denied") status = "denied";
+      });
+  }
+
+  /* ---------- subscriptions ---------- */
+  function subscribeConfig(){
+    if (!available || unsubConfig) return;
+    unsubConfig = db.collection("config").doc("main").onSnapshot(function(snap){
+      status = "online";
+      if (snap.exists) applyConfig(snap.data());
+    }, function(err){
+      unsubConfig = null;
+      if (err && err.code === "permission-denied") status = "denied";
+      else if (err && err.code === "unavailable") status = "offline";
+    });
+  }
+  function subscribeOwn(){
+    if (!available || !authUser || unsubOwn) return;
+    var session = sessionAccount();
+    if (!session) return;
+    if (session.account.firebaseUid && session.account.firebaseUid !== authUser.uid) return;
+    unsubOwn = db.collection("users").doc(authUser.uid).onSnapshot(function(snap){
+      status = "online";
+      if (!snap.exists) return;
+      ownDocCache = snap.data();
+      applyOwnDoc(ownDocCache);
+    }, function(err){
+      unsubOwn = null;
+      if (err && err.code === "permission-denied") status = "denied";
+    });
+  }
+  var myReqCb = null;
+  function watchMyRequests(cb){
+    myReqCb = cb;
+    if (!available || !authUser) return;
+    if (unsubMyReq) unsubMyReq();
+    unsubMyReq = db.collection("requests").where("uid", "==", authUser.uid)
+      .onSnapshot(function(snap){
+        var list = [];
+        snap.forEach(function(doc){
+          var data = doc.data();
+          data.fbId = doc.id;
+          list.push(data);
+        });
+        list.sort(function(a, b){ return num(b.createdAt, 0) - num(a.createdAt, 0); });
+        cb(list);
+      }, function(){});
+  }
+  function watchAdmin(onUsers, onRequests){
+    if (!available || !authUser) return false;
+    if (adminKnown === null){
+      checkAdmin().then(function(isAdmin){
+        if (isAdmin) watchAdmin(onUsers, onRequests);
+      });
+      return true;
+    }
+    if (!adminKnown) return false;
+    if (unsubAdminUsers) unsubAdminUsers();
+    if (unsubAdminReq) unsubAdminReq();
+    unsubAdminUsers = db.collection("users").onSnapshot(function(snap){
+      status = "online";
+      var list = [];
+      snap.forEach(function(doc){
+        var data = doc.data();
+        data.uid = doc.id;
+        delete data.state; /* board needs fields + transactions only */
+        list.push(data);
+      });
+      list.sort(function(a, b){ return num(a.createdAt, 0) - num(b.createdAt, 0); });
+      onUsers(list);
+    }, function(err){
+      if (err && err.code === "permission-denied") status = "denied";
+    });
+    unsubAdminReq = db.collection("requests").onSnapshot(function(snap){
+      var list = [];
+      snap.forEach(function(doc){
+        var data = doc.data();
+        data.fbId = doc.id;
+        list.push(data);
+      });
+      list.sort(function(a, b){ return num(b.createdAt, 0) - num(a.createdAt, 0); });
+      onRequests(list);
+    }, function(){});
+    return true;
+  }
+
+  if (available){
+    var subscribedUid = "";
+    auth.onAuthStateChanged(function(user){
+      authUser = user || null;
+      if (authUser && authUser.uid !== subscribedUid){
+        /* account switch without sign-out: drop the old user's streams */
+        if (unsubOwn){ unsubOwn(); unsubOwn = null; }
+        if (unsubMyReq){ unsubMyReq(); unsubMyReq = null; }
+        if (unsubReferrals){ unsubReferrals(); unsubReferrals = null; }
+        if (unsubAdminUsers){ unsubAdminUsers(); unsubAdminUsers = null; }
+        if (unsubAdminReq){ unsubAdminReq(); unsubAdminReq = null; }
+        ownDocCache = null;
+        adminKnown = null;
+        subscribedUid = authUser.uid;
+      }
+      if (authUser){
+        status = "online";
+        subscribeConfig();
+        subscribeOwn();
+        subscribeReferrals();
+        checkAdmin();
+        if (myReqCb && !unsubMyReq) watchMyRequests(myReqCb);
+        /* offline play waiting to go up */
+        if (num(syncMeta.dirtyAt, 0) > 0)
+          setTimeout(function(){ pushNow().catch(function(){}); }, 600);
+      } else {
+        if (unsubOwn){ unsubOwn(); unsubOwn = null; }
+        if (unsubMyReq){ unsubMyReq(); unsubMyReq = null; }
+        if (unsubReferrals){ unsubReferrals(); unsubReferrals = null; }
+        adminKnown = null;
+        subscribedUid = "";
+        subscribeConfig(); /* may succeed if rules allow; denied is fine */
+      }
+    });
+    document.addEventListener("visibilitychange", function(){
+      if (document.hidden) pushNow().catch(function(){});
+    });
+    window.addEventListener("beforeunload", function(){
+      if (num(syncMeta.dirtyAt, 0) > 0) pushNow().catch(function(){});
+    });
+  }
+
+  window.GMFirebase = {
+    available: available,
+    status: function(){ return status; },
+    isAdminSession: isAdminSession,
+    markAdminSession: markAdminSession,
+    isApplyingRemote: function(){ return applyingRemote; },
+    currentUid: function(){ return authUser ? authUser.uid : ""; },
+    emailFor: emailFor,
+    passwordFor: passwordFor,
+    signIn: signIn,
+    registerAuth: registerAuth,
+    adminCreateAuth: adminCreateAuth,
+    deleteAuthUser: deleteAuthUser,
+    updateOwnPassword: updateOwnPassword,
+    signOut: signOut,
+    getUserDoc: getUserDoc,
+    setUserDoc: setUserDoc,
+    setUserField: setUserField,
+    deleteUserDoc: deleteUserDoc,
+    findReferrer: findReferrer,
+    creditReferrer: creditReferrer,
+    adminAdjust: adminAdjust,
+    createRequest: createRequest,
+    updateRequest: updateRequest,
+    buildUserDoc: buildUserDoc,
+    stateSaved: stateSaved,
+    pushNow: pushNow,
+    noteSynced: function(username, uid, updatedAt){
+      syncMeta.username = username;
+      syncMeta.uid = uid;
+      syncMeta.lastSyncAt = num(updatedAt, Date.now());
+      syncMeta.dirtyAt = 0;
+      saveSyncMeta();
+      var raw = null;
+      try { raw = localStorage.getItem(STATE_PREFIX + encodeURIComponent(username)); }
+      catch(e){}
+      if (raw) lastStateSig = stateSig(raw);
+    },
+    markDirty: function(username){
+      syncMeta.username = username;
+      syncMeta.dirtyAt = Date.now();
+      saveSyncMeta();
+    },
+    syncMeta: function(){ return clean(syncMeta); },
+    onConfig: onConfig,
+    lastConfig: function(){ return lastConfig; },
+    pushConfig: pushConfig,
+    watchAdmin: watchAdmin,
+    watchMyRequests: watchMyRequests,
+    ensureCodeDocs: ensureCodeDocs,
+    checkAdmin: checkAdmin,
+    isAdmin: function(){ return adminKnown; }
+  };
+})();
+</script>
+
 <script>
 /* Player accounts: every player gets a separate display name,
-   unique username and PIN. In this static build the account
-   registry and each player's saved game live in this browser;
-   the Firebase live build can move the same account shape online. */
+   unique username and PIN. Accounts live on Firebase (Auth +
+   Firestore) so the same ID works on every phone; this browser
+   keeps a local copy for offline fallback and instant loading. */
 (function(){
   "use strict";
   var REGISTRY_KEY = "goldenMela.accounts.v1";
@@ -4026,8 +4926,11 @@
       noAccount:"No ID yet?", goRegister:"Create a new ID",
       hasAccount:"Already have an ID?", goLogin:"Log in",
       freeCoins:"New IDs get 500 free coins.",
-      deviceNote:"In this version, accounts are saved in this device's browser; using the same ID on every phone needs the Firebase live version. Remember your PIN.",
+      deviceNote:"Your ID is live — log in with the same username and PIN on any phone and your balance stays the same everywhere. Remember your PIN and never share it.",
       showPassword:"Show PIN", hidePassword:"Hide PIN",
+      offlineFlash:"⚠️ Live sync is not reachable right now — playing on this device for now; your ID will sync automatically when the connection is back.",
+      offlineNoAccount:"No internet connection to the live server. Connect to the internet and try again — your ID lives online now.",
+      pinResetLive:"This is a live account — its PIN cannot be reset from here. The player can change the PIN after logging in, or the owner can reset it in the Firebase console.",
       usernameAvailable:"✓ This username is available.", usernameTaken:"This username is already taken — choose another.",
       usernameInvalid:"Username must be 3–20 characters and start with an English letter or number.",
       nameRequired:"Enter your name (2–24 characters).",
@@ -4096,8 +4999,11 @@
       noAccount:"আইডি নেই?", goRegister:"নতুন আইডি খুলুন",
       hasAccount:"আগেই আইডি আছে?", goLogin:"লগইন করুন",
       freeCoins:"নতুন আইডিতে ৫০০ কয়েন ফ্রি।",
-      deviceNote:"এই সংস্করণে অ্যাকাউন্ট এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে; সব ফোনে একই আইডি চালাতে Firebase লাইভ সংস্করণ লাগবে। পিন মনে রাখুন।",
+      deviceNote:"আপনার আইডি এখন লাইভ — একই ইউজারনেম আর পিন দিয়ে সব ফোনে লগইন করুন, ব্যালেন্স সব জায়গায় একই থাকবে। পিন মনে রাখুন, কারো সঙ্গে ভাগ করবেন না।",
       showPassword:"পিন দেখান", hidePassword:"পিন লুকান",
+      offlineFlash:"⚠️ এখন লাইভ সার্ভারে সংযোগ পাওয়া যাচ্ছে না — আপাতত এই ডিভাইসেই খেলুন; সংযোগ ফিরলেই আপনার আইডি অটোমেটিক সিঙ্ক হয়ে যাবে।",
+      offlineNoAccount:"লাইভ সার্ভারে ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। ইন্টারনেট চালু করে আবার চেষ্টা করুন — আপনার আইডি এখন অনলাইনে থাকে।",
+      pinResetLive:"এটি লাইভ অ্যাকাউন্ট — এখান থেকে এর পিন বদলানো যাবে না। খেলোয়াড় লগইন করে নিজে পিন বদলাতে পারবেন, অথবা মালিক Firebase কনসোল থেকে রিসেট করতে পারবেন।",
       usernameAvailable:"✓ এই ইউজারনেমটি ব্যবহার করা যাবে।", usernameTaken:"এই ইউজারনেমটি আগেই নেওয়া হয়েছে—অন্য একটা বেছে নিন।",
       usernameInvalid:"ইউজারনেম ৩–২০ অক্ষরের হতে হবে এবং ইংরেজি অক্ষর বা সংখ্যা দিয়ে শুরু হতে হবে।",
       nameRequired:"আপনার নাম লিখুন (২–২৪ অক্ষর)।",
@@ -4166,7 +5072,7 @@
       noAccount:"ID नहीं है?", goRegister:"नई ID बनाएं",
       hasAccount:"पहले से ID है?", goLogin:"लॉग इन करें",
       freeCoins:"नई ID पर 500 कॉइन मुफ़्त।",
-      deviceNote:"इस संस्करण में अकाउंट इस डिवाइस के ब्राउज़र में रहता है; हर फ़ोन पर वही ID चलाने के लिए Firebase लाइव संस्करण चाहिए। पिन याद रखें।",
+      deviceNote:"आपकी ID अब लाइव है — किसी भी फ़ोन पर वही यूज़रनेम और पिन से लॉग इन करें, बैलेंस हर जगह एक जैसा रहेगा। पिन याद रखें।",
       showPassword:"पिन दिखाएं", hidePassword:"पिन छिपाएं",
       usernameAvailable:"✓ यह यूज़रनेम उपलब्ध है।", usernameTaken:"यह यूज़रनेम पहले से लिया गया है — दूसरा चुनें।",
       usernameInvalid:"यूज़रनेम 3–20 अक्षरों का हो और अंग्रेज़ी अक्षर या नंबर से शुरू हो।",
@@ -4234,7 +5140,7 @@
       noAccount:"ID இல்லையா?", goRegister:"புதிய ID உருவாக்குங்கள்",
       hasAccount:"ஏற்கனவே ID உள்ளதா?", goLogin:"உள்நுழைக",
       freeCoins:"புதிய ID-க்கு 500 காசுகள் இலவசம்.",
-      deviceNote:"இந்த பதிப்பில் கணக்கு இந்த சாதனத்தின் உலாவியில் சேமிக்கப்படும்; எல்லா தொலைபேசிகளிலும் அதே ID-க்கு Firebase நேரடி பதிப்பு தேவை. PIN-ஐ நினைவில் வைத்திருங்கள்.",
+      deviceNote:"உங்கள் ID இப்போது நேரலையில் உள்ளது — எந்த தொலைபேசியிலும் அதே பயனர் பெயர் மற்றும் PIN-ஆல் உள்நுழையுங்கள், இருப்பு எங்கும் ஒன்றாக இருக்கும். PIN-ஐ நினைவில் வையுங்கள்.",
       showPassword:"PIN-ஐக் காட்டு", hidePassword:"PIN-ஐ மறை",
       usernameAvailable:"✓ இந்த பயனர் பெயர் கிடைக்கிறது.", usernameTaken:"இந்த பயனர் பெயர் ஏற்கனவே எடுக்கப்பட்டது — வேறொன்றைத் தேர்ந்தெடுங்கள்.",
       usernameInvalid:"பயனர் பெயர் 3–20 எழுத்துகள் இருக்க வேண்டும், ஆங்கில எழுத்து அல்லது எண்ணில் தொடங்க வேண்டும்.",
@@ -4302,7 +5208,7 @@
       noAccount:"ID نہیں ہے؟", goRegister:"نئی ID بنائیں",
       hasAccount:"پہلے سے ID ہے؟", goLogin:"لاگ ان کریں",
       freeCoins:"نئی ID پر 500 کوائن مفت۔",
-      deviceNote:"اس ورژن میں اکاؤنٹ اس ڈیوائس کے براؤزر میں محفوظ رہتا ہے؛ ہر فون پر وہی ID چلانے کے لیے Firebase لائیو ورژن چاہیے۔ پن یاد رکھیں۔",
+      deviceNote:"آپ کی ID اب لائیو ہے — کسی بھی فون پر وہی یوزرنیم اور پن سے لاگ ان کریں، بیلنس ہر جگہ ایک جیسا رہے گا۔ پن یاد رکھیں۔",
       showPassword:"پن دکھائیں", hidePassword:"پن چھپائیں",
       usernameAvailable:"✓ یہ یوزرنیم دستیاب ہے۔", usernameTaken:"یہ یوزرنیم پہلے سے لیا گیا ہے — دوسرا منتخب کریں۔",
       usernameInvalid:"یوزرنیم 3–20 حروف کا ہو اور انگریزی حرف یا نمبر سے شروع ہو۔",
@@ -4370,7 +5276,7 @@
       noAccount:"ID छैन?", goRegister:"नयाँ ID बनाउनुहोस्",
       hasAccount:"पहिले नै ID छ?", goLogin:"लगइन गर्नुहोस्",
       freeCoins:"नयाँ ID मा 500 सिक्का निःशुल्क।",
-      deviceNote:"यस संस्करणमा खाता यस डिभाइसको ब्राउजरमा रहन्छ; सबै फोनमा उही ID चलाउन Firebase लाइभ संस्करण चाहिन्छ। पिन सम्झनुहोस्।",
+      deviceNote:"तपाईंको ID अब लाइभ छ — कुनै पनि फोनमा उही युजरनेम र पिनले लगइन गर्नुहोस्, ब्यालेन्स सबैतिर एउटै रहन्छ। पिन सम्झनुहोस्।",
       showPassword:"पिन देखाउनुहोस्", hidePassword:"पिन लुकाउनुहोस्",
       usernameAvailable:"✓ यो युजरनेम उपलब्ध छ।", usernameTaken:"यो युजरनेम पहिले नै लिइसकिएको छ — अर्को छान्नुहोस्।",
       usernameInvalid:"युजरनेम 3–20 अक्षरको हुनुपर्छ र अंग्रेजी अक्षर वा अंकबाट सुरु हुनुपर्छ।",
@@ -4638,13 +5544,14 @@
       referralCount:account.referralCount || 0,
       referralBonusTotal:account.referralBonusTotal || 0,
       referredBy:account.referredBy || "",
+      firebaseUid:account.firebaseUid || "",
       current:!!reg && reg.sessionUsername === account.usernameKey
     };
   }
   function getAccountState(account){
     return account ? readJSON(stateKey(account.usernameKey)) : null;
   }
-  function createAccount(options){
+  function createAccountLocal(options){
     options = options || {};
     var displayName = cleanDisplayName(options.displayName);
     var username = normalizeUsername(options.username);
@@ -4655,7 +5562,7 @@
     var legacyState = readJSON(LEGACY_KEY);
     var claimLegacy = !!options.claimLegacy && accountCount(reg) === 0
       && legacyState && legacyState.profile && legacyState.profile.id;
-    var playerId = claimLegacy ? legacyState.profile.id : genPlayerId(reg, legacyState);
+    var playerId = options.playerId || (claimLegacy ? legacyState.profile.id : genPlayerId(reg, legacyState));
     var adminCfg = defaultAdminCfg(legacyState);
     var coins = typeof options.startingCoins === "number" && isFinite(options.startingCoins)
       ? Math.max(0, Math.round(options.startingCoins))
@@ -4680,8 +5587,9 @@
         passwordAlgo:hashed.algo, passwordIterations:hashed.iterations,
         blocked:false, createdAt:now, lastLoginAt:options.login ? now : 0,
         failedLogins:0, lockUntil:0,
-        referredBy:referrer ? referrer.usernameKey : "",
-        referralCount:0, referralBonusTotal:0
+        referredBy:options.referredBy || (referrer ? referrer.usernameKey : ""),
+        referralCount:0, referralBonusTotal:0,
+        firebaseUid:options.firebaseUid || ""
       };
       var state;
       if (claimLegacy){
@@ -4748,7 +5656,8 @@
           armLoginGate(username);
           try { localStorage.setItem(FLASH_KEY, t("createdFlash", {
             name:displayName, id:playerId, username:username
-          }) + (referralFlashText ? " " + referralFlashText : "")); } catch(e) {}
+          }) + (referralFlashText ? " " + referralFlashText : "")
+            + (options.offlineFlash ? " " + t("offlineFlash") : "")); } catch(e) {}
         }
       } catch(e) {
         try { localStorage.removeItem(stateKey(username)); } catch(ignore) {}
@@ -4757,7 +5666,7 @@
       return publicAccount(account, reg);
     });
   }
-  function login(usernameInput, password){
+  function loginLocal(usernameInput, password, offlineFlash){
     var username = normalizeUsername(usernameInput);
     var reg = readRegistry();
     var account = reg.accounts[username];
@@ -4796,8 +5705,330 @@
       armLoginGate(username);
       try { localStorage.setItem(FLASH_KEY, t("loginFlash", {
         name:account.displayName, id:account.playerId, username:account.username
-      })); } catch(e) {}
+      }) + (offlineFlash ? " " + t("offlineFlash") : "")); } catch(e) {}
       return publicAccount(account, reg);
+    });
+  }
+  /* ===== Firebase live accounts =====
+     Register/login go to Firebase Auth + Firestore first, so the same
+     ID works on every phone. The local registry/state copy is then
+     materialized from the cloud document and the rest of the game
+     runs unchanged. If Firebase is unreachable (or Firestore rules
+     are not pasted yet) the device-local account is used with a
+     notice, and it migrates/syncs on the next online login. */
+  function fbReady(){ return !!(window.GMFirebase && GMFirebase.available); }
+  function fbConfigAdminCfg(){
+    var cfg = fbReady() ? GMFirebase.lastConfig() : null;
+    return (cfg && cfg.adminCfg) || null;
+  }
+  function materializeFirebaseAccount(uid, username, pin, doc, opts){
+    opts = opts || {};
+    var reg = readRegistry();
+    var existing = reg.accounts[username] || null;
+    var localState = existing ? getAccountState(existing) : null;
+    var meta = fbReady() ? GMFirebase.syncMeta() : {};
+    var keepLocal = !!(opts.keepLocalState && localState
+      && typeof meta.dirtyAt === "number" && meta.dirtyAt > (doc.updatedAt || 0));
+    var state;
+    if (keepLocal){
+      state = localState;
+    } else if (doc.state && typeof doc.state === "object"){
+      state = clone(doc.state);
+      if (typeof doc.balance === "number") state.balance = doc.balance;
+      if (typeof doc.vault === "number") state.vault = doc.vault;
+      if (typeof doc.level === "number") state.level = doc.level;
+      if (typeof doc.xp === "number") state.xp = doc.xp;
+      if (doc.dayBonus) state.dayBonus = clone(doc.dayBonus);
+      if (doc.daily) state.daily = clone(doc.daily);
+      if (Array.isArray(doc.transactions) && doc.transactions.length)
+        state.transactions = clone(doc.transactions);
+    } else {
+      state = freshState(doc.playerId, doc.displayName || doc.name || username,
+        username, typeof doc.balance === "number" ? doc.balance : 500, null);
+      if (typeof doc.vault === "number") state.vault = doc.vault;
+      if (typeof doc.level === "number") state.level = doc.level;
+      if (typeof doc.xp === "number") state.xp = doc.xp;
+    }
+    state.profile = state.profile || {};
+    state.profile.id = doc.playerId || state.profile.id;
+    state.profile.name = doc.displayName || doc.name || state.profile.name || username;
+    state.profile.username = username;
+    if (typeof state.profile.avatar !== "number") state.profile.avatar = 0;
+    var salt = existing && existing.salt ? existing.salt : randomSalt();
+    return hashPassword(pin, salt)
+      .then(function(hashed){
+        var now = Date.now();
+        var account = {
+          username:username, usernameKey:username,
+          displayName:state.profile.name,
+          playerId:state.profile.id,
+          salt:salt,
+          passwordHash:hashed.hash, passwordAlgo:hashed.algo,
+          passwordIterations:hashed.iterations,
+          blocked:!!doc.blocked,
+          createdAt:doc.createdAt || (existing && existing.createdAt) || now,
+          lastLoginAt:now, failedLogins:0, lockUntil:0,
+          referredBy:doc.referredBy || (existing && existing.referredBy) || "",
+          referralCount:doc.referralCount || 0,
+          referralBonusTotal:doc.referralBonusTotal || 0,
+          firebaseUid:uid
+        };
+        writeJSON(stateKey(username), state);
+        reg = readRegistry();
+        reg.accounts[username] = account;
+        reg.sessionUsername = username;
+        reg.lastUsername = username;
+        writeRegistry(reg);
+        armLoginGate(username);
+        try { localStorage.setItem(FLASH_KEY,
+          t(opts.flashKind === "created" ? "createdFlash" : "loginFlash", {
+            name:account.displayName, id:account.playerId, username:username
+          }) + (opts.referralFlashText ? " " + opts.referralFlashText : "")
+          + (opts.offlineFlash ? " " + t("offlineFlash") : "")); } catch(e) {}
+        if (fbReady()){
+          if (keepLocal) GMFirebase.markDirty(username);
+          else GMFirebase.noteSynced(username, uid, doc.updatedAt || now);
+        }
+        return publicAccount(account, reg);
+      });
+  }
+  function uploadLocalAccount(uid, username, pin, flashKind){
+    var reg = readRegistry();
+    var account = reg.accounts[username];
+    var state = account ? getAccountState(account) : null;
+    if (!account || !state) return Promise.reject(authError("invalidLogin"));
+    var doc = GMFirebase.buildUserDoc(state, {
+      username:username, displayName:account.displayName,
+      playerId:account.playerId, referredBy:account.referredBy || "",
+      referralCount:account.referralCount || 0,
+      referralBonusTotal:account.referralBonusTotal || 0,
+      blocked:!!account.blocked, createdAt:account.createdAt || Date.now(),
+      lastLoginAt:Date.now()
+    });
+    return GMFirebase.setUserDoc(uid, doc, true).then(function(){
+      GMFirebase.ensureCodeDocs(uid, username, account.displayName, account.playerId);
+      return materializeFirebaseAccount(uid, username, pin, doc,
+        { flashKind:flashKind, keepLocalState:true });
+    });
+  }
+  function firebaseRegister(options, displayName, username, password){
+    var referralInput = String(options.referralCode || "").trim();
+    var legacyState = readJSON(LEGACY_KEY);
+    var reg = readRegistry();
+    var claimLegacy = !!options.claimLegacy && accountCount(reg) === 0
+      && legacyState && legacyState.profile && legacyState.profile.id;
+    var playerId = claimLegacy ? legacyState.profile.id : genPlayerId(reg, legacyState);
+    var cfgAdmin = fbConfigAdminCfg();
+    var adminCfg = cfgAdmin || defaultAdminCfg(legacyState);
+    var coins = typeof options.startingCoins === "number" && isFinite(options.startingCoins)
+      ? Math.max(0, Math.round(options.startingCoins))
+      : Math.max(0, Math.round(Number(adminCfg.startingBalance) || 500));
+    var refCfg = referralSettings(adminCfg);
+    if (referralInput && !refCfg.enabled) throw authError("referralPaused");
+    return GMFirebase.registerAuth(username, password).then(function(uid){
+      var referrer = null, referralAmount = 0, referralFlashText = "";
+      var referralStep = Promise.resolve();
+      if (referralInput){
+        referralStep = GMFirebase.findReferrer(referralInput).then(function(found){
+          if (!found || found.uid === uid || found.data.blocked
+              || found.data.usernameKey === username)
+            throw authError("referralInvalid");
+          referrer = found;
+          referralAmount = refCfg.min
+            + Math.floor(Math.random() * (refCfg.max - refCfg.min + 1));
+          return GMFirebase.creditReferrer(found.uid, referralAmount,
+            "🎁 লিংক শেয়ার বোনাস — বন্ধু @" + username + " আপনার কোডে আইডি খুলেছেন",
+            "🎁 লিংক শেয়ার বোনাস!",
+            "আপনার রেফারেন্স কোডে বন্ধু " + displayName + " (@" + username
+              + ") নতুন আইডি খুলেছেন — " + referralAmount
+              + " কয়েন বোনাস অটোমেটিক আপনার ব্যালেন্সে যোগ হয়েছে! 🎉",
+            { t:Date.now(), fromUid:found.uid,
+              fromUsername:found.data.usernameKey || "",
+              fromName:found.data.displayName || found.data.name || "",
+              toUid:uid, toUsername:username, toName:displayName,
+              code:found.data.referralCode || "", amount:referralAmount })
+            .then(function(){
+              referralFlashText = t("referralFlash", {
+                amount:referralAmount,
+                name:found.data.displayName || found.data.name || found.data.usernameKey
+              });
+            });
+        });
+      }
+      return referralStep.then(function(){
+        var state;
+        if (claimLegacy){
+          state = clone(legacyState);
+          state.profile = state.profile || {};
+          state.profile.id = playerId;
+          state.profile.name = displayName;
+          state.profile.username = username;
+          if (typeof state.profile.avatar !== "number") state.profile.avatar = 0;
+          state.adminCfg = defaultAdminCfg(legacyState);
+        } else {
+          state = freshState(playerId, displayName, username, coins, legacyState);
+        }
+        var doc = GMFirebase.buildUserDoc(state, {
+          username:username, displayName:displayName, playerId:playerId,
+          referredBy:referrer ? (referrer.data.usernameKey || "") : "",
+          createdAt:Date.now(), lastLoginAt:Date.now()
+        });
+        return GMFirebase.setUserDoc(uid, doc, false).then(function(){
+          GMFirebase.ensureCodeDocs(uid, username, displayName, playerId);
+          return materializeFirebaseAccount(uid, username, password, doc,
+            { flashKind:"created", referralFlashText:referralFlashText });
+        }, function(err){
+          if (err && (err.code === "gm/denied" || err.code === "gm/network")){
+            /* Auth account exists; Firestore not ready yet. Play on
+               this device and sync automatically once rules are on. */
+            return materializeFirebaseAccount(uid, username, password, doc,
+              { flashKind:"created", referralFlashText:referralFlashText,
+                offlineFlash:true, keepLocalState:false })
+              .then(function(account){
+                GMFirebase.markDirty(username);
+                return account;
+              });
+          }
+          throw err;
+        });
+      }).catch(function(err){
+        if (err && err.code === "referralInvalid"){
+          return GMFirebase.deleteAuthUser().then(function(){ throw err; });
+        }
+        throw err;
+      });
+    });
+  }
+  function firebaseAdminCreate(options, displayName, username, password){
+    var legacyState = readJSON(LEGACY_KEY);
+    var reg = readRegistry();
+    var playerId = genPlayerId(reg, legacyState);
+    var coins = typeof options.startingCoins === "number" && isFinite(options.startingCoins)
+      ? Math.max(0, Math.round(options.startingCoins)) : 500;
+    return GMFirebase.adminCreateAuth(username, password).then(function(uid){
+      var state = freshState(playerId, displayName, username, coins, legacyState);
+      var doc = GMFirebase.buildUserDoc(state, {
+        username:username, displayName:displayName, playerId:playerId,
+        createdAt:Date.now(), lastLoginAt:0
+      });
+      return GMFirebase.setUserDoc(uid, doc, false).then(function(){
+        GMFirebase.ensureCodeDocs(uid, username, displayName, playerId);
+        return createAccountLocal({
+          displayName:displayName, username:username, password:password,
+          startingCoins:coins, claimLegacy:false, login:false,
+          playerId:playerId, firebaseUid:uid, referralCode:""
+        });
+      });
+    });
+  }
+  function createAccount(options){
+    options = options || {};
+    var displayName = cleanDisplayName(options.displayName);
+    var username = normalizeUsername(options.username);
+    var password = normalizePin(options.password);
+    validateAccountInput(displayName, username, password, options.confirm);
+    if (!fbReady()){
+      options.offlineFlash = !!options.login;
+      return createAccountLocal(options);
+    }
+    if (readRegistry().accounts[username]) throw authError("usernameTaken");
+    if (options.login){
+      return firebaseRegister(options, displayName, username, password)
+        .catch(function(err){
+          if (err && err.code === "gm/taken") throw authError("usernameTaken");
+          if (err && err.code === "gm/network"){
+            var localOpts = clone(options);
+            localOpts.offlineFlash = true;
+            return createAccountLocal(localOpts);
+          }
+          throw err;
+        });
+    }
+    /* admin creating a player: live account + local board entry */
+    return firebaseAdminCreate(options, displayName, username, password)
+      .catch(function(err){
+        if (err && err.code === "gm/taken") throw authError("usernameTaken");
+        if (err && (err.code === "gm/network" || err.code === "gm/denied"))
+          return createAccountLocal(options);
+        throw err;
+      });
+  }
+  function firebaseLogin(username, pin){
+    return GMFirebase.signIn(username, pin).then(function(uid){
+      return GMFirebase.getUserDoc(uid).then(function(doc){
+        if (!doc){
+          var reg = readRegistry();
+          if (reg.accounts[username] && getAccountState(reg.accounts[username]))
+            return uploadLocalAccount(uid, username, pin, "login");
+          var playerId = genPlayerId(reg, readJSON(LEGACY_KEY));
+          var cfgAdmin = fbConfigAdminCfg();
+          var coins = Math.max(0, Math.round(
+            Number(cfgAdmin && cfgAdmin.startingBalance) || 500));
+          var state = freshState(playerId, username, username, coins, null);
+          var freshDoc = GMFirebase.buildUserDoc(state, {
+            username:username, displayName:username, playerId:playerId,
+            createdAt:Date.now(), lastLoginAt:Date.now()
+          });
+          return GMFirebase.setUserDoc(uid, freshDoc, false).then(function(){
+            return materializeFirebaseAccount(uid, username, pin, freshDoc,
+              { flashKind:"login" });
+          });
+        }
+        if (doc.blocked){
+          return GMFirebase.signOut().then(function(){ throw authError("blocked"); });
+        }
+        GMFirebase.ensureCodeDocs(uid, username,
+          doc.displayName || doc.name || username, doc.playerId);
+        return materializeFirebaseAccount(uid, username, pin, doc,
+          { flashKind:"login", keepLocalState:true }).then(function(account){
+            var meta = GMFirebase.syncMeta();
+            if (meta.dirtyAt) return GMFirebase.pushNow().then(function(){ return account; },
+              function(){ return account; });
+            return account;
+          });
+      });
+    });
+  }
+  function login(usernameInput, password){
+    var username = normalizeUsername(usernameInput);
+    var pin = normalizePin(password);
+    if (!validUsername(username) || !validPin(pin)) throw authError("invalidLogin");
+    if (!fbReady()){
+      var reg0 = readRegistry();
+      if (!reg0.accounts[username]) throw authError("offlineNoAccount");
+      return loginLocal(username, pin, true);
+    }
+    return firebaseLogin(username, pin).catch(function(err){
+      var code = err && err.code;
+      if (code === "gm/too-many") throw authError("locked", { seconds:60 });
+      if (code === "gm/network" || code === "gm/denied"){
+        var reg = readRegistry();
+        if (!reg.accounts[username]) throw authError("offlineNoAccount");
+        return loginLocal(username, pin, true);
+      }
+      if (code === "gm/invalid"){
+        /* maybe a device-local account from before the live version:
+           verify the PIN locally, then migrate it to Firebase */
+        var reg2 = readRegistry();
+        var account = reg2.accounts[username];
+        if (!account) throw authError("invalidLogin");
+        if (account.blocked) throw authError("blocked");
+        return verifyPassword(account, pin).then(function(ok){
+          if (!ok) return loginLocal(username, pin, false);
+          return GMFirebase.registerAuth(username, pin).then(function(uid){
+            return uploadLocalAccount(uid, username, pin, "login");
+          }).catch(function(err2){
+            if (err2 && err2.code === "gm/taken"){
+              if (account.firebaseUid) return loginLocal(username, pin, true);
+              throw authError("invalidLogin");
+            }
+            if (err2 && (err2.code === "gm/network" || err2.code === "gm/denied"))
+              return loginLocal(username, pin, true);
+            throw err2;
+          });
+        });
+      }
+      throw err;
     });
   }
   function currentAccount(){
@@ -4814,6 +6045,7 @@
       var item = publicAccount(account, reg);
       item.displayName = profile.name || account.displayName;
       item.balance = typeof state.balance === "number" ? state.balance : 0;
+      item.vault = typeof state.vault === "number" ? state.vault : 0;
       item.level = typeof state.level === "number" ? state.level : 1;
       item.transactions = Array.isArray(state.transactions) ? state.transactions.slice() : [];
       item.dayBonus = (state.dayBonus && typeof state.dayBonus === "object") ? state.dayBonus : null;
@@ -4891,19 +6123,23 @@
     account.blocked = !!blocked;
     if (account.blocked && reg.sessionUsername === username) reg.sessionUsername = "";
     writeRegistry(reg);
+    if (account.firebaseUid && window.GMFirebase)
+      GMFirebase.setUserField(account.firebaseUid, { blocked:!!blocked }).catch(function(){});
     return true;
   }
   function deleteAccount(usernameInput){
     var username = normalizeUsername(usernameInput);
     var reg = readRegistry();
     if (!reg.accounts[username]) return false;
+    var firebaseUid = reg.accounts[username].firebaseUid || "";
     delete reg.accounts[username];
+    if (firebaseUid && window.GMFirebase) GMFirebase.deleteUserDoc(firebaseUid);
     if (reg.sessionUsername === username) reg.sessionUsername = "";
     writeRegistry(reg);
     try { localStorage.removeItem(stateKey(username)); } catch(e) {}
     return true;
   }
-  function resetPassword(usernameInput, newPassword){
+  function resetPassword(usernameInput, newPassword, allowFirebase){
     var username = normalizeUsername(usernameInput);
     var password = normalizePin(newPassword);
     if (!validPin(password)) throw authError("passwordShort");
@@ -4911,6 +6147,7 @@
     var reg = readRegistry();
     var account = reg.accounts[username];
     if (!account) throw authError("invalidLogin");
+    if (account.firebaseUid && !allowFirebase) throw authError("pinResetLive");
     var salt = randomSalt();
     return hashPassword(password, salt).then(function(hashed){
       reg = readRegistry();
@@ -4939,7 +6176,15 @@
       return verifyPassword(account, currentInput);
     }).then(function(ok){
       if (!ok) throw authError("currentPasswordWrong");
-      return resetPassword(current.usernameKey, newPassword);
+      return resetPassword(current.usernameKey, newPassword, true).then(function(done){
+        var reg2 = readRegistry();
+        var acc2 = reg2.accounts[current.usernameKey];
+        if (acc2 && acc2.firebaseUid && window.GMFirebase
+            && GMFirebase.currentUid() === acc2.firebaseUid)
+          return GMFirebase.updateOwnPassword(normalizePin(newPassword))
+            .then(function(){ return done; }, function(){ return done; });
+        return done;
+      });
     });
   }
   function resolvePlayerId(input){
@@ -4955,7 +6200,14 @@
     reg.sessionUsername = "";
     writeRegistry(reg);
     clearLoginGate();
-    window.location.reload();
+    var reloaded = false;
+    function reload(){
+      if (!reloaded){ reloaded = true; window.location.reload(); }
+    }
+    if (window.GMFirebase && GMFirebase.available){
+      setTimeout(reload, 1800);
+      GMFirebase.signOut().then(reload, reload);
+    } else reload();
   }
 
   window.GMAccounts = {
@@ -6014,7 +7266,7 @@
         </div>
         <p class="pin-msg" id="admContactMsg" role="status" aria-live="polite"></p>
         <p class="admin-note" id="admContactState" style="margin-top:4px"></p>
-        <p class="admin-note" style="margin-top:6px">অন্যান্য সেটিংসের মতোই নম্বর এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে — সবার ফোনে একই নম্বর দেখাতে Firebase লাইভ সংস্করণ লাগবে।</p>
+        <p class="admin-note" style="margin-top:6px">নম্বর সেভ করলেই লাইভ সার্ভারে যাবে — সব ইউজারের ফোনে বাটন দেখা যাবে।</p>
       </div>
       <div>
         <h3>⬇️ হিসাব ডাউনলোড (CSV)</h3>
@@ -6036,7 +7288,7 @@
         </div>
         <p class="pin-msg" id="pinChangeMsg" role="status"></p>
       </div>
-      <p class="admin-note">এই সংস্করণে সেটিংস, নোটিশ, ইউজার তালিকা আর লগ এই ডিভাইসের ব্রাউজারেই সংরক্ষিত থাকে — অন্য ডিভাইসের ইউজারদের উপর এগুলো কাজ করবে না (কয়েকজন নমুনা ইউজার ও অনুরোধ দেওয়া আছে দেখার জন্য)। সবার জন্য স্থায়ী অ্যাডমিন নিয়ন্ত্রণ Firebase লাইভ সংস্করণে আসবে। PIN এই ডিভাইসের ব্রাউজারেই সংরক্ষিত থাকে — অন্য ডিভাইসে প্রথমবার নতুন করে PIN বসাতে হবে। কয়েন শুধু ভার্চুয়াল — আসল টাকা নয়, টাকায় বদলানোও যায় না।</p>
+      <p class="admin-note">সেটিংস, নোটিশ আর ইউজার তালিকা এখন লাইভ সার্ভারে থাকে — সব ডিভাইসের ইউজারদের উপর কাজ করে। ইন্টারনেট না থাকলে এই ডিভাইসের তথ্য দেখাবে। PIN এই ডিভাইসের ব্রাউজারেই সংরক্ষিত থাকে — অন্য ডিভাইসে প্রথমবার নতুন করে PIN বসাতে হবে। কয়েন শুধু ভার্চুয়াল — আসল টাকা নয়, টাকায় বদলানোও যায় না।</p>
     </div>
   </section>
 
@@ -6312,7 +7564,7 @@
         </details>
         <details>
           <summary>আমার হিসাব কি সংরক্ষিত থাকে?</summary>
-          <p>হ্যাঁ — প্রতিটা ইউজারনেমের প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল, অর্জন আর সেটিংস আলাদাভাবে এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে, পেজ রিফ্রেশ করলেও থাকবে। তবে অন্য ডিভাইসে একই আইডি চালাতে Firebase লাইভ সংস্করণ লাগবে; ব্রাউজারের ডেটা মুছে ফেললে এই সংস্করণের হিসাব হারিয়ে যাবে।</p>
+          <p>হ্যাঁ — প্রতিটা ইউজারনেমের প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল, অর্জন আর সেটিংস লাইভ সার্ভারে সংরক্ষিত থাকে। একই ইউজারনেম আর পিন দিয়ে যেকোনো ফোনে লগইন করলেই সব হিসাব পেয়ে যাবেন।</p>
         </details>
         <details>
           <summary>কয়েন শেষ হয়ে গেলে কী করবো?</summary>
@@ -6669,7 +7921,7 @@
   })();
   </script>
 
-  <p class="rules">এই কয়েন শুধু এই খেলার ভেতরের ভার্চুয়াল কয়েন — এর কোনো আর্থিক মূল্য নেই, কেনা যায় না, আসল টাকায় বদলানো বা বাইরে পাঠানোও যায় না।<br>প্রতিটা ইউজারনেমের প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল আর সেটিংস আলাদাভাবে এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে — রিফ্রেশ করলেও হিসাব থাকবে।</p>
+  <p class="rules">এই কয়েন শুধু এই খেলার ভেতরের ভার্চুয়াল কয়েন — এর কোনো আর্থিক মূল্য নেই, কেনা যায় না, আসল টাকায় বদলানো বা বাইরে পাঠানোও যায় না।<br>প্রতিটা ইউজারনেমের প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল আর সেটিংস লাইভ সার্ভারে সংরক্ষিত থাকে — একই ইউজারনেম আর পিনে সব ফোনে একই হিসাব।</p>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite" title="টাচ করলে বন্ধ হবে"></div>
@@ -7268,6 +8520,7 @@
       try { localStorage.setItem(ADMIN_CFG_KEY, JSON.stringify(adminCfg)); } catch(e) {}
       syncAccountRegistry();
       storeOK = true;
+      if (window.GMFirebase) GMFirebase.stateSaved();
     }catch(e){ storeOK = false; }
   }
   function loadState(){
@@ -10725,9 +11978,11 @@
     getJackpot: function(){ return jackpot; },
     setJackpot: function(v){ jackpot = v; jackpotBase = v; render(); },
     getBonusBase: function(){ return bonusBase; },
-    setBonusBase: function(v){ bonusBase = v; render(); },
+    setBonusBase: function(v){ bonusBase = v; render();
+      if (window.GMFirebase) GMFirebase.pushConfig({ bonusBase:bonusBase }); },
     isMaintenance: function(){ return maintenanceOn; },
-    setMaintenance: function(on){ maintenanceOn = !!on; if (on) stopAuto(); render(); },
+    setMaintenance: function(on){ maintenanceOn = !!on; if (on) stopAuto(); render();
+      if (window.GMFirebase) GMFirebase.pushConfig({ maintenance:maintenanceOn }); },
     toast: toast,
     dismissAdminToast: dismissAdminToast,
     notify: notify,
@@ -10773,6 +12028,7 @@
       }
       renderLobby();
       render();
+      if (window.GMFirebase) GMFirebase.pushConfig({ adminCfg:adminCfg });
     },
     transactions: function(){ return transactions.slice(); },
     settleExternal: function(label, payout, cost){
@@ -10828,6 +12084,8 @@
       }catch(e){ return null; }
     },
     isNewPlayer: function(){ return isNewPlayer; },
+    isBusy: function(){ return busy; },
+    reloadState: function(){ loadState(); render(); },
     playerStats: function(){ return { games:stats.games, wins:stats.wins, big:stats.big, bet:stats.bet }; },
     noteDeposit: function(amount){
       ensureDayBonus();
@@ -11269,6 +12527,11 @@
     });
   });
   function openAdminBoard(){
+    if (window.GMFirebase){
+      GMFirebase.markAdminSession();
+      if (GMFirebase.available)
+        GMFirebase.watchAdmin(mergeRemoteUsers, mergeRemoteRequests);
+    }
     var g = game();
     if (g){
       document.getElementById("admJackpotInput").value = g.getJackpot();
@@ -11280,6 +12543,16 @@
     }
     audit("অ্যাডমিন বোর্ড খোলা হয়েছে");
     renderAdmin();
+    if (window.GMFirebase && GMFirebase.available){
+      admSay(GMFirebase.status() === "online"
+        ? "✅ লাইভ সার্ভারের সঙ্গে যুক্ত — আসল ইউজারদের তথ্য লাইভ দেখাচ্ছে।"
+        : "⚠️ লাইভ সার্ভারে সংযোগ নেই — আপাতত এই ডিভাইসের তথ্য দেখাচ্ছে।",
+        GMFirebase.status() === "online");
+      GMFirebase.checkAdmin().then(function(isAdmin){
+        if (!isAdmin && GMFirebase.status() === "online")
+          admSay("⚠️ এই আইডি এখনো লাইভ অ্যাডমিন নয় — Firebase কনসোলে admins কালেকশনে আপনার UID দিয়ে ডকুমেন্ট বানালেই সব ইউজার ও সেটিংস লাইভ কাজ করবে।", false);
+      });
+    }
     adminBoard.hidden = false;
     adminBoard.scrollTop = 0;
     document.documentElement.classList.add("admin-locked");
@@ -11349,6 +12622,194 @@
   var contact = { whatsapp:"", telegram:"" };
   loadAdmState();
   seedDemoTx();
+  /* ===== Firebase live board data =====
+     Real users/requests stream in from Firestore and replace the
+     sample rows. Config written by the admin (notices, speeds,
+     contact numbers, vault) is applied here on every other device. */
+  var fbLive = false;
+  function boardEditing(){
+    var el = document.activeElement;
+    return !!(el && adminBoard.contains(el)
+      && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+  }
+  function mergeRemoteUsers(list){
+    if (!list.length) return;
+    fbLive = true;
+    var myUid = window.GMFirebase ? GMFirebase.currentUid() : "";
+    var seen = {};
+    list.forEach(function(d){
+      var existing = null;
+      admUsers.forEach(function(u){
+        if (u.firebaseUid === d.uid
+            || (d.usernameKey && u.usernameKey === d.usernameKey)
+            || (d.playerId && u.id === d.playerId)
+            || (myUid && d.uid === myUid && u.self)) existing = u;
+      });
+      if (!existing){
+        existing = { self:false, tx:[] };
+        admUsers.push(existing);
+      }
+      existing.id = d.playerId || existing.id || "";
+      existing.name = d.displayName || d.name || existing.name || "";
+      existing.username = d.username || d.usernameKey || "";
+      existing.usernameKey = d.usernameKey || d.username || "";
+      existing.firebaseUid = d.uid;
+      existing.account = true;
+      existing.balance = typeof d.balance === "number" ? d.balance : 0;
+      existing.vault = typeof d.vault === "number" ? d.vault : 0;
+      existing.level = typeof d.level === "number" ? d.level : 1;
+      existing.blocked = !!d.blocked;
+      existing.referralCode = d.referralCode || "";
+      existing.referralCount = d.referralCount || 0;
+      existing.referralBonusTotal = d.referralBonusTotal || 0;
+      existing.tx = Array.isArray(d.transactions) ? d.transactions : [];
+      existing.winRate = typeof d.winRate === "number" ? d.winRate : null;
+      existing.lastActive = d.lastActiveAt || 0;
+      if (myUid && d.uid === myUid) existing.self = true;
+      seen[d.uid] = true;
+    });
+    admUsers = admUsers.filter(function(u){
+      return u.firebaseUid ? !!seen[u.firebaseUid] : !!u.self;
+    });
+    var g = game();
+    if (g){
+      var map = {};
+      admUsers.forEach(function(u){
+        if (typeof u.winRate === "number") map[u.id] = u.winRate;
+      });
+      var old = userWinMap();
+      Object.keys(old).forEach(function(id){
+        var u = findUser(id);
+        if (map[id] === undefined && !(u && u.firebaseUid)) map[id] = old[id];
+      });
+      if (JSON.stringify(map) !== JSON.stringify(old))
+        g.setAdminCfg({ userWin:map });
+    }
+    syncSelf();
+    if (!adminBoard.hidden && !boardEditing()) renderAdmin();
+  }
+  function mapRemoteRequest(d){
+    return {
+      rid:d.fbId, fbId:d.fbId, uid:d.uid || "", type:d.type,
+      userId:d.userId, name:d.name, username:d.username || "",
+      amount:d.amount, status:d.status || "pending",
+      message:d.message || "", when:d.when || "",
+      mine:!!(window.GMFirebase && d.uid && d.uid === GMFirebase.currentUid())
+    };
+  }
+  function mergeRemoteRequests(list){
+    fbLive = true;
+    var mapped = list.map(mapRemoteRequest);
+    var localOnly = admRequests.filter(function(r){ return !r.fbId && r.mine; });
+    admRequests = mapped.concat(localOnly);
+    renderMyRequests();
+    if (!adminBoard.hidden && !boardEditing()) renderAdmin();
+  }
+  function mergeMyRequests(list){
+    if (!list.length) return;
+    fbLive = true;
+    var mapped = list.map(mapRemoteRequest);
+    var ids = {};
+    mapped.forEach(function(r){ ids[r.fbId] = true; });
+    admRequests = mapped.concat(admRequests.filter(function(r){
+      return !(r.fbId && ids[r.fbId]) && !(r.mine && r.fbId);
+    }));
+    renderMyRequests();
+    if (!adminBoard.hidden && !boardEditing()) renderAdmin();
+  }
+  function decideRequestFb(r, approve){
+    var dep = r.type === "deposit";
+    var kindName = dep ? "জমা" : "উত্তোলন";
+    if (!approve){
+      r.status = "rejected";
+      GMFirebase.updateRequest(r.fbId, { status:"rejected" }).catch(function(){
+        admSay("⚠️ লাইভ সার্ভারে প্রত্যাখ্যান পাঠানো যায়নি — ইন্টারনেট দেখুন।", false);
+      });
+      logTx(kindName + "র অনুরোধ প্রত্যাখ্যান: " + r.name + " (" + r.userId + ") — " + fmt(r.amount) + " কয়েন");
+      admSay(kindName + "র অনুরোধ প্রত্যাখ্যান করা হয়েছে।", true);
+      renderAdmin(); renderMyRequests();
+      return;
+    }
+    var user = findUser(r.userId);
+    if (!user || !user.firebaseUid){
+      admSay("এই আইডির লাইভ ইউজার এখনো তালিকায় আসেনি — একটু পরে আবার চেষ্টা করুন।", false);
+      return;
+    }
+    syncSelf();
+    if (dep && user.balance < r.amount){
+      admSay(user.name + "-এর ব্যালেন্সে এখন " + fmt(user.balance) + " কয়েন — " + fmt(r.amount)
+        + " কয়েন কাটা যাবে না। ব্যালেন্স বাড়লে আবার চেষ্টা করুন।", false);
+      return;
+    }
+    if (!dep && user.blocked){
+      admSay(user.name + " ব্লক করা আছে — আগে ব্লক তুলুন, তারপর কয়েন পাঠান।", false);
+      return;
+    }
+    if (!dep && admVault < r.amount){
+      admSay("অ্যাডমিন ভল্টে এখন " + fmt(admVault) + " কয়েন — " + fmt(r.amount)
+        + " কয়েন উত্তোলন দেওয়া যাবে না। আগে ভল্টে কয়েন যোগ করুন।", false);
+      return;
+    }
+    var label = dep ? "🏦 অ্যাডমিনের কাছে কয়েন জমা" : "💸 অ্যাডমিনের কাছ থেকে উত্তোলন";
+    var dbCfg = game() ? game().getAdminCfg() : {};
+    var opts = dep
+      ? { depositBonus:{ pct:dbCfg.dayBonusPct, enabled:dbCfg.dayBonusEnabled !== false } }
+      : {};
+    GMFirebase.adminAdjust(user.firebaseUid, dep ? -r.amount : r.amount, label, opts)
+      .then(function(res){
+        r.status = "approved";
+        admVault += dep ? r.amount : -r.amount;
+        user.balance = res.balance;
+        GMFirebase.updateRequest(r.fbId, { status:"approved" }).catch(function(){});
+        logTx((dep ? "জমা অনুমোদন: " : "উত্তোলন অনুমোদন: ") + user.name + " (" + user.id + ") "
+          + (dep ? "−" : "+") + fmt(r.amount) + " কয়েন · অ্যাডমিন ভল্টে এখন " + fmt(admVault) + " কয়েন"
+          + (res.bonus > 0 ? " · দৈনিক বোনাস +" + fmt(res.bonus) + " কয়েন অটো গেছে" : ""));
+        admSay("✅ " + user.name + " (" + user.id + ")-এর "
+          + (dep ? "ব্যালেন্স থেকে " + fmt(r.amount) + " কয়েন কেটে ভল্টে জমা হয়েছে।"
+                 : "আইডিতে ভল্ট থেকে " + fmt(r.amount) + " কয়েন পাঠানো হয়েছে।")
+          + " ভল্টে এখন " + fmt(admVault) + " কয়েন।"
+          + (res.bonus > 0 ? " সঙ্গে দৈনিক বোনাস +" + fmt(res.bonus) + " কয়েন অটোমেটিক যোগ হয়েছে।" : ""), true);
+        if (user.self && game()){
+          game().toast(dep
+            ? "অ্যাডমিন আপনার জমা অনুমোদন করেছেন: −" + fmt(r.amount) + " কয়েন 🏦"
+            : "অ্যাডমিন আপনার উত্তোলন অনুমোদন করেছেন: +" + fmt(r.amount) + " কয়েন!");
+        }
+        renderAdmin(); renderMyRequests();
+      })
+      .catch(function(){
+        admSay("⚠️ লাইভ সার্ভারে করা যায়নি — ইন্টারনেট দেখে আবার চেষ্টা করুন।", false);
+      });
+  }
+  if (window.GMFirebase && GMFirebase.available){
+    GMFirebase.onConfig(function(cfg){
+      if (!adminBoard.hidden) return; /* admin is editing: local wins */
+      if (Array.isArray(cfg.notices)){
+        notices = cfg.notices.filter(function(x){ return typeof x === "string"; });
+        renderList(); renderTicker();
+      }
+      if (typeof cfg.speedLevel === "number"){
+        speedLevel = Math.max(1, Math.min(10, Math.round(cfg.speedLevel)));
+        renderSpeed();
+      }
+      if (typeof cfg.authSpeedLevel === "number"){
+        authSpeedLevel = Math.max(1, Math.min(10, Math.round(cfg.authSpeedLevel)));
+        renderAuthSpeed(); applyAuthNoticeSpeed();
+      }
+      if (typeof cfg.authNoticeText === "string"){
+        authNoticeText = cfg.authNoticeText.slice(0, 1200);
+        applyAuthNoticeText();
+      }
+      if (cfg.contact && typeof cfg.contact === "object"){
+        contact = { whatsapp: normalizeWhatsapp(cfg.contact.whatsapp) || "",
+                    telegram: normalizeTelegram(cfg.contact.telegram) || "" };
+        renderContact();
+        fillContactInputs();
+      }
+      if (typeof cfg.admVault === "number" && isFinite(cfg.admVault))
+        admVault = Math.max(0, Math.round(cfg.admVault));
+    });
+    GMFirebase.watchMyRequests(mergeMyRequests);
+  }
 
   var admMsg = document.getElementById("admMsg");
   function admSay(text, ok){
@@ -11364,11 +12825,13 @@
       var existing = null;
       admUsers.forEach(function(u){
         if (u.usernameKey === account.usernameKey || u.id === account.playerId
+            || (account.firebaseUid && u.firebaseUid === account.firebaseUid)
             || (account.current && u.self)) existing = u;
       });
       if (!existing){
         existing = { id:account.playerId, name:account.displayName, balance:account.balance,
-          level:account.level, blocked:account.blocked, self:false, tx:account.transactions };
+          level:account.level, blocked:account.blocked, self:false, tx:account.transactions,
+          firebaseUid:account.firebaseUid || "" };
         admUsers.push(existing);
       }
       existing.id = account.playerId;
@@ -11377,16 +12840,19 @@
       existing.usernameKey = account.usernameKey;
       existing.account = true;
       existing.self = !!account.current;
-      existing.balance = account.balance;
-      existing.level = account.level;
-      existing.blocked = account.blocked;
+      existing.firebaseUid = account.firebaseUid || existing.firebaseUid || "";
+      if (!(existing.firebaseUid && !existing.self)){
+        existing.balance = account.balance;
+        existing.level = account.level;
+        existing.blocked = account.blocked;
+      }
       existing.referralCode = account.referralCode || "";
       existing.referralCount = account.referralCount || 0;
       existing.referralBonusTotal = account.referralBonusTotal || 0;
-      if (!existing.self) existing.tx = account.transactions;
+      if (!existing.self && !existing.firebaseUid) existing.tx = account.transactions;
     });
     admUsers = admUsers.filter(function(u){
-      return !u.account || seen[u.usernameKey];
+      return !u.account || seen[u.usernameKey] || u.firebaseUid;
     });
     if (accounts.length){
       admUsers.forEach(function(u){
@@ -11426,6 +12892,20 @@
       var r = game().adjustCoins(amount, label);
       syncSelf();
       return r.applied;
+    }
+    if (user.firebaseUid && !user.self && window.GMFirebase && GMFirebase.available){
+      var appliedFb = amount;
+      if (user.balance + appliedFb < 0) appliedFb = -user.balance;
+      appliedFb = Math.round(appliedFb * 100) / 100;
+      user.balance = Math.round((user.balance + appliedFb) * 100) / 100;
+      if (appliedFb !== 0) recordUserTx(user, label || "অ্যাডমিন কয়েন", appliedFb);
+      GMFirebase.adminAdjust(user.firebaseUid, amount, label).then(function(res){
+        user.balance = res.balance;
+        if (!adminBoard.hidden) refreshOpenPanels(user);
+      }).catch(function(){
+        admSay("⚠️ লাইভ সার্ভারে কয়েন পাঠানো যায়নি — ইন্টারনেট দেখে আবার চেষ্টা করুন।", false);
+      });
+      return appliedFb;
     }
     if (user.account && window.GMAccounts){
       var accountResult = window.GMAccounts.adjustCoins(user.usernameKey, amount, label);
@@ -11482,6 +12962,11 @@
       audit("আলাদা জেতার হার: " + u.name + " (" + u.id + ") — " + bn(rate) + "%");
       admSay("✅ " + u.name + " (" + u.id + ")-এর জেতার হার এখন " + bn(rate) + "%।", true);
     }
+    if (u.firebaseUid && window.GMFirebase)
+      GMFirebase.setUserField(u.firebaseUid, {
+        winRate:(rate === null || rate === undefined)
+          ? null : Math.max(0, Math.min(100, Math.round(rate)))
+      }).catch(function(){});
     renderUsers();
   }
   function recordUserTx(u, label, delta, extra){
@@ -11705,6 +13190,10 @@
         tx:admTx, audit:admAudit.slice(0,80), nextRid:nextRid, contact:contact, vault:admVault
       }));
     }catch(e){}
+    if (window.GMFirebase) GMFirebase.pushConfig({
+      notices:notices, speedLevel:speedLevel, authSpeedLevel:authSpeedLevel,
+      authNoticeText:authNoticeText, contact:contact, admVault:admVault
+    });
   }
   function loadAdmState(){
     var raw = null;
@@ -12287,6 +13776,10 @@
   }
   function decideRequest(r, approve){
     if (r.status !== "pending") return;
+    if (r.fbId && window.GMFirebase && GMFirebase.available){
+      decideRequestFb(r, approve);
+      return;
+    }
     var dep = r.type === "deposit";
     var kindName = dep ? "জমা" : "উত্তোলন";
     if (!approve){
@@ -12436,7 +13929,8 @@
       top.appendChild(nm); top.appendChild(usernameEl); top.appendChild(idEl);
       var typeBadge = document.createElement("span");
       typeBadge.className = "adm-badge " + (u.account ? "account" : "sample");
-      typeBadge.textContent = u.account ? "অ্যাকাউন্ট" : "নমুনা";
+      typeBadge.textContent = u.account
+        ? (u.firebaseUid ? "লাইভ অ্যাকাউন্ট" : "অ্যাকাউন্ট") : "নমুনা";
       top.appendChild(typeBadge);
       top.appendChild(liveBtn); top.appendChild(txBtn); top.appendChild(badge);
       if (u.self){
@@ -12473,6 +13967,8 @@
           u.blocked = !u.blocked;
           if (u.account && window.GMAccounts)
             window.GMAccounts.setBlocked(u.usernameKey, u.blocked);
+          if (u.firebaseUid && window.GMFirebase)
+            GMFirebase.setUserField(u.firebaseUid, { blocked:u.blocked }).catch(function(){});
           logTx((u.blocked ? "ব্লক: " : "ব্লক তোলা: ") + u.name + " (" + u.id + ")");
           admSay(u.blocked ? u.name + "-কে ব্লক করা হয়েছে।" : u.name + "-এর ব্লক তোলা হয়েছে।", true);
           renderAdmin();
@@ -12490,6 +13986,8 @@
           }
           if (u.account && window.GMAccounts)
             window.GMAccounts.deleteAccount(u.usernameKey);
+          if (u.firebaseUid && window.GMFirebase)
+            GMFirebase.deleteUserDoc(u.firebaseUid);
           admUsers = admUsers.filter(function(x){ return x !== u; });
           if (openTxId === u.id) openTxId = null;
           if (openLiveId === u.id) openLiveId = null;
@@ -12505,7 +14003,7 @@
         actions.appendChild(blockBtn); actions.appendChild(delBtn);
       }
       var passwordActions = null;
-      if (u.account && !u.self){
+      if ((u.account || u.firebaseUid) && !u.self){
         passwordActions = document.createElement("div");
         passwordActions.className = "adm-user-actions";
         passwordActions.style.marginTop = "8px";
@@ -12521,6 +14019,10 @@
         resetPasswordBtn.className = "adm-btn gold";
         resetPasswordBtn.textContent = "পিন বদলান";
         resetPasswordBtn.addEventListener("click", function(){
+          if (u.firebaseUid){
+            admSay("এটি লাইভ অ্যাকাউন্ট — এখান থেকে এর পিন বদলানো যাবে না। খেলোয়াড় লগইন করে নিজে পিন বদলাতে পারবেন, অথবা Firebase কনসোল থেকে রিসেট করতে হবে।", false);
+            return;
+          }
           if (!window.GMAccounts) return;
           resetPasswordBtn.disabled = true;
           var promise;
@@ -12573,10 +14075,12 @@
         var liveNote = document.createElement("p");
         liveNote.className = "admin-note";
         liveNote.textContent = u.self
-          ? "এখন লগইন করা খেলোয়াড়ের আসল খেলা এখানে লাইভ আসে — বাজি, জয়/হার আর ব্যালেন্স সঙ্গে সঙ্গে বদলায়। সব ডিভাইসের ইউজারদের লাইভ দেখতে Firebase লাইভ সংস্করণ লাগবে।"
-          : u.account
-            ? "এই ডিভাইসে খোলা অ্যাকাউন্টের আগের লেনদেন এখানে দেখা যাচ্ছে। লাইভ খেলা শুধু এখন লগইন করা খেলোয়াড়ের দেখা যায়; সব ডিভাইসের লাইভ দেখতে Firebase লাইভ সংস্করণ লাগবে।"
-            : "এই সংস্করণে নমুনা ইউজারদের খেলা সিমুলেটেডভাবে লাইভ চলতে থাকে। সব ডিভাইসের আসল ইউজারদের লাইভ দেখতে Firebase লাইভ সংস্করণ লাগবে।";
+          ? "এখন লগইন করা খেলোয়াড়ের আসল খেলা এখানে লাইভ আসে — বাজি, জয়/হার আর ব্যালেন্স সঙ্গে সঙ্গে বদলায়।"
+          : u.firebaseUid
+            ? "লাইভ অ্যাকাউন্টের লেনদেন সার্ভার থেকে লাইভ আসে — খেললেই এখানে আপডেট হয়।"
+            : u.account
+              ? "এই ডিভাইসে খোলা অ্যাকাউন্টের আগের লেনদেন এখানে দেখা যাচ্ছে।"
+              : "নমুনা ইউজারদের খেলা সিমুলেটেডভাবে লাইভ চলতে থাকে।";
         livePanel.appendChild(liveHead); livePanel.appendChild(feedUl);
         livePanel.appendChild(liveNote);
         li.appendChild(livePanel);
@@ -12994,16 +14498,33 @@
     var text = msgInput.value.trim().slice(0, 160)
       || (dep ? ("আমার আইডি " + p.id + " থেকে " + fmt(amt) + " কয়েন কেটে জমা নিয়ে নাও 🏦")
               : ("আমার এই আইডিতে " + fmt(amt) + " কয়েন পাঠাও 🙏"));
-    admRequests.unshift({
+    var entry = {
       rid: nextRid++, type: reqType, userId: p.id, name: p.name, username: p.username || "", amount: amt,
       message: text, status: "pending", mine: true, when: nowTime()
-    });
+    };
+    admRequests.unshift(entry);
+    var sentLive = false;
+    if (window.GMFirebase && GMFirebase.available && GMFirebase.currentUid()){
+      sentLive = true;
+      GMFirebase.createRequest({
+        uid: GMFirebase.currentUid(), username: p.username || "",
+        userId: p.id, name: p.name, type: reqType, amount: amt,
+        message: text, status: "pending", createdAt: Date.now(), when: entry.when
+      }).then(function(id){
+        entry.fbId = id;
+        entry.rid = id;
+        saveAdmState();
+      }).catch(function(){
+        out.textContent = "⚠️ অনুরোধটি লাইভ সার্ভারে পাঠানো যায়নি — ইন্টারনেট দেখে আবার পাঠান।";
+      });
+    }
     amtInput.value = ""; msgInput.value = "";
     if (dep && game() && game().noteDepositRequest) game().noteDepositRequest();
     saveAdmState();
-    out.textContent = dep
+    out.textContent = (dep
       ? "✅ জমার অনুরোধ পাঠানো হয়েছে! অ্যাডমিন মেসেজ দেখে অনুমোদন করলেই আপনার ব্যালেন্স থেকে " + fmt(amt) + " কয়েন কেটে ভল্টে জমা হবে।"
-      : "✅ উত্তোলনের অনুরোধ পাঠানো হয়েছে! অ্যাডমিন অনুমোদন করলেই আপনার আইডিতে " + fmt(amt) + " কয়েন যোগ হবে।";
+      : "✅ উত্তোলনের অনুরোধ পাঠানো হয়েছে! অ্যাডমিন অনুমোদন করলেই আপনার আইডিতে " + fmt(amt) + " কয়েন যোগ হবে।")
+      + (sentLive ? "" : " ⚠️ এখন লাইভ সার্ভারে সংযোগ নেই — ইন্টারনেট ফিরলে আবার পাঠাবেন, তবেই অ্যাডমিন দেখতে পাবেন।");
     renderMyRequests();
     if (!adminBoard.hidden) renderAdmin();
   });
@@ -13322,6 +14843,7 @@
     try{ localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); }catch(e){}
     cfgSig = JSON.stringify(cfg) + "|" + JSON.stringify(bet);
     document.dispatchEvent(new Event("gm:richgolden"));
+    if (window.GMFirebase) GMFirebase.pushConfig({ rg:cfg });
   }
   function saveBet(){
     try{
@@ -15778,7 +17300,7 @@
     "Telegram-এর ইউজারনেম (@ দিয়ে) অথবা দেশের কোডসহ ফোন নম্বর — যেকোনো একটা লিখলেই চলবে।":"A Telegram username (with @) or a phone number with country code — either works.",
     "💾 নম্বর সংরক্ষণ করুন":"💾 Save numbers",
     "🗑️ নম্বর মুছে ফেলুন":"🗑️ Delete numbers",
-    "অন্যান্য সেটিংসের মতোই নম্বর এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে — সবার ফোনে একই নম্বর দেখাতে Firebase লাইভ সংস্করণ লাগবে।":"Like other settings, numbers are stored in this device's browser — showing the same number on everyone's phone needs the Firebase live version.",
+    "নম্বর সেভ করলেই লাইভ সার্ভারে যাবে — সব ইউজারের ফোনে বাটন দেখা যাবে।":"Saving the numbers sends them to the live server — the buttons appear on every user's phone.",
     "⬇️ হিসাব ডাউনলোড (CSV)":"⬇️ Download records (CSV)",
     "ইউজারদের CSV":"Users CSV",
     "লেনদেনের CSV":"Transactions CSV",
@@ -15789,7 +17311,7 @@
     "আবার লিখুন":"Type it again",
     "নতুন PIN আবার লিখুন":"Type the new PIN again",
     "PIN বদলান":"Change PIN",
-    "এই সংস্করণে সেটিংস, নোটিশ, ইউজার তালিকা আর লগ এই ডিভাইসের ব্রাউজারেই সংরক্ষিত থাকে — অন্য ডিভাইসের ইউজারদের উপর এগুলো কাজ করবে না (কয়েকজন নমুনা ইউজার ও অনুরোধ দেওয়া আছে দেখার জন্য)। সবার জন্য স্থায়ী অ্যাডমিন নিয়ন্ত্রণ Firebase লাইভ সংস্করণে আসবে। PIN এই ডিভাইসের ব্রাউজারেই সংরক্ষিত থাকে — অন্য ডিভাইসে প্রথমবার নতুন করে PIN বসাতে হবে। কয়েন শুধু ভার্চুয়াল — আসল টাকা নয়, টাকায় বদলানোও যায় না।":"In this version, settings, notices, the user list and logs are stored in this device's browser — they do not affect users on other devices (a few sample users and requests are included to explore). Permanent admin control for everyone will come with the Firebase live version. The PIN is stored in this device's browser — on another device you set a new PIN the first time. Coins are virtual only — not real money and cannot be exchanged for money.",
+    "সেটিংস, নোটিশ আর ইউজার তালিকা এখন লাইভ সার্ভারে থাকে — সব ডিভাইসের ইউজারদের উপর কাজ করে। ইন্টারনেট না থাকলে এই ডিভাইসের তথ্য দেখাবে। PIN এই ডিভাইসের ব্রাউজারেই সংরক্ষিত থাকে — অন্য ডিভাইসে প্রথমবার নতুন করে PIN বসাতে হবে। কয়েন শুধু ভার্চুয়াল — আসল টাকা নয়, টাকায় বদলানোও যায় না।":"Settings, notices and the user list now live on the live server and apply to users on every device. Without internet this device's data is shown. The PIN is stored in this device's browser — on another device you set a new PIN the first time. Coins are virtual only — not real money and cannot be exchanged for money.",
     "অ্যাডমিন PIN":"Admin PIN",
     "অ্যাডমিন প্রবেশ":"Admin login",
     "অ্যাডমিন PIN বসান":"Set admin PIN",
@@ -15905,8 +17427,8 @@
     "অটো প্লে চালু করলে স্লট জাতীয় খেলা নিজে নিজে ১০ বার পর্যন্ত চলবে — কয়েন শেষ হলে বা আবার বাটনে চাপ দিলে থেমে যাবে। টার্বো চালু করলে ঘূর্ণন দ্রুত শেষ হবে। যে খেলায় নিজে সিদ্ধান্ত নিতে হয় (যেমন খনি খোঁজা, ব্ল্যাকজ্যাক), সেখানে অটো প্লে চলবে না।":"Auto play runs slot-style games by itself up to 10 rounds — it stops when coins run out or you press the button again. Turbo makes spins finish faster. Games where you make decisions yourself (like Mines or Blackjack) do not support auto play.",
     "আমার হিসাব কি সংরক্ষিত থাকে?":"Is my account saved?",
     "হ্যাঁ — প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল, অর্জন আর সেটিংস এই ডিভাইসের ব্রাউজারেই সংরক্ষিত থাকে, পেজ রিফ্রেশ করলেও থাকবে। তবে অন্য ডিভাইসে বা ব্রাউজারের ডেটা মুছে ফেললে হিসাব নতুন করে শুরু হবে।":"Yes — your profile, balance, vault, level, achievements and settings are stored in this device's browser and survive a page refresh. On another device, or if browser data is cleared, the account starts over.",
-    "হ্যাঁ — প্রতিটা ইউজারনেমের প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল, অর্জন আর সেটিংস আলাদাভাবে এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে, পেজ রিফ্রেশ করলেও থাকবে। তবে অন্য ডিভাইসে একই আইডি চালাতে Firebase লাইভ সংস্করণ লাগবে; ব্রাউজারের ডেটা মুছে ফেললে এই সংস্করণের হিসাব হারিয়ে যাবে।":"Yes — each username's profile, balance, vault, level, achievements and settings are stored separately in this device's browser and survive a page refresh. Using the same ID on another device needs the Firebase live version; clearing browser data will lose this version's records.",
-    "প্রতিটা ইউজারনেমের প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল আর সেটিংস আলাদাভাবে এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে — রিফ্রেশ করলেও হিসাব থাকবে।":"Each username's profile, balance, vault, level and settings are stored separately in this device's browser — records stay after a refresh.",
+    "হ্যাঁ — প্রতিটা ইউজারনেমের প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল, অর্জন আর সেটিংস লাইভ সার্ভারে সংরক্ষিত থাকে। একই ইউজারনেম আর পিন দিয়ে যেকোনো ফোনে লগইন করলেই সব হিসাব পেয়ে যাবেন।":"Yes — each username's profile, balance, vault, level, achievements and settings are stored on the live server. Log in with the same username and PIN on any phone and everything is there.",
+    "প্রতিটা ইউজারনেমের প্রোফাইল, ব্যালেন্স, ভল্ট, লেভেল আর সেটিংস লাইভ সার্ভারে সংরক্ষিত থাকে — একই ইউজারনেম আর পিনে সব ফোনে একই হিসাব।":"Each username's profile, balance, vault, level and settings are stored on the live server — the same username and PIN give the same account on every phone.",
     "কয়েন শেষ হয়ে গেলে কী করবো?":"What if I run out of coins?",
     "ফ্রি বোনাস নিন, দৈনিক বোনাস নিন, মিশন শেষ করুন, অথবা “অ্যাডমিনকে মেসেজ” কার্ড থেকে কয়েনের অনুরোধ পাঠান। ভল্টে কয়েন থাকলে সেখান থেকেও ফেরত আনতে পারবেন।":"Claim the free bonus, claim the daily bonus, finish missions, or send a coin request from the “Message the admin” card. If the vault has coins, you can bring those back too.",
     "আমার প্রোফাইল":"My profile",
@@ -16311,8 +17833,9 @@
     "এই আইডি বা নামে কোনো ইউজার পাওয়া যায়নি।":"No user found with this ID or name.",
     "এখনো কোনো লেনদেন হয়নি।":"No transactions yet.",
     "এখনো খেলা শুরু হয়নি — খেললেই এখানে লাইভ দেখা যাবে।":"No games played yet — play will appear here live.",
-    "এই ডিভাইসের খেলোয়াড়ের আসল খেলা এখানে লাইভ আসে — বাজি, জয়/হার আর ব্যালেন্স সঙ্গে সঙ্গে বদলায়। সব ডিভাইসের ইউজারদের লাইভ দেখতে Firebase লাইভ সংস্করণ লাগবে।":"This device's player's real play appears here live — bets, wins/losses and balance update instantly. Watching users on all devices live needs the Firebase live version.",
-    "এই সংস্করণে নমুনা ইউজারদের খেলা সিমুলেটেডভাবে লাইভ চলতে থাকে। সব ডিভাইসের আসল ইউজারদের লাইভ দেখতে Firebase লাইভ সংস্করণ লাগবে।":"In this version, sample users' play runs as a live simulation. Watching real users on all devices live needs the Firebase live version.",
+    "এখন লগইন করা খেলোয়াড়ের আসল খেলা এখানে লাইভ আসে — বাজি, জয়/হার আর ব্যালেন্স সঙ্গে সঙ্গে বদলায়।":"The logged-in player's real play appears here live — bets, wins/losses and balance update instantly.",
+    "লাইভ অ্যাকাউন্টের লেনদেন সার্ভার থেকে লাইভ আসে — খেললেই এখানে আপডেট হয়।":"Live account transactions stream from the server — they update here as the player plays.",
+    "নমুনা ইউজারদের খেলা সিমুলেটেডভাবে লাইভ চলতে থাকে।":"Sample users' play runs as a live simulation.",
     "✅ অনুমোদন — কয়েন পাঠান":"✅ Approve — send coins",
     "✖ প্রত্যাখ্যান":"✖ Reject",
     "অনুমোদিত ✓ কয়েন পাঠানো হয়েছে":"Approved ✓ coins sent",
